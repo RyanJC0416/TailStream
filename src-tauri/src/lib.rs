@@ -5,6 +5,8 @@ mod host_api;
 mod models;
 mod network;
 mod storage;
+mod stream_engine;
+mod tsnet_manager;
 mod utils;
 
 use models::{
@@ -12,7 +14,12 @@ use models::{
     HostConsoleSnapshot, HostEngine, HostProfile, PingResult, PortProbeResult,
     StreamLaunchRequest, SystemSnapshot,
 };
-use tauri::AppHandle;
+use stream_engine::{
+    BuiltinAppEntry, BuiltinPairResult, BuiltinStreamSession, BuiltinStreamStartRequest,
+    StreamEngine,
+};
+use tauri::{AppHandle, Manager, RunEvent, State};
+use tsnet_manager::{BuiltinTsnetStatus, TsnetManager, TunnelOpenResult};
 
 #[tauri::command]
 async fn get_system_snapshot() -> SystemSnapshot {
@@ -20,14 +27,171 @@ async fn get_system_snapshot() -> SystemSnapshot {
 }
 
 #[tauri::command]
-async fn run_tailscale_ping(target: String, count: Option<u32>) -> Result<PingResult, String> {
-    network::tailscale_ping(&target, count.unwrap_or(3)).await
+async fn run_tailscale_ping(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    target: String,
+    count: Option<u32>,
+) -> Result<PingResult, String> {
+    let c = count.unwrap_or(3);
+    // Prefer built-in tsnet ping when running, fall back to system Tailscale CLI
+    let st = tsnet.status(&app).await;
+    if st.backend_state == "Running" {
+        if let Ok(res) = tsnet.ping(&app, &target, c).await {
+            return Ok(res);
+        }
+    }
+    network::tailscale_ping(&target, c).await
 }
 
 #[tauri::command]
-async fn probe_host_ports(target: String) -> Result<PortProbeResult, String> {
+async fn probe_host_ports(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    target: String,
+) -> Result<PortProbeResult, String> {
+    // If built-in tsnet is active for a 100.x target, open tunnel first and probe via loopback
+    if target.trim().starts_with("100.") {
+        let st = tsnet.status(&app).await;
+        if st.backend_state == "Running" {
+            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
+                if t.ok {
+                    let mut res = network::probe_streaming_ports(&t.local_ip).await?;
+                    res.target = target;
+                    return Ok(res);
+                }
+            }
+        }
+    }
     network::probe_streaming_ports(&target).await
 }
+
+// --- Built-in tsnet Mesh Commands (Zero External Tailscale Required) ---
+
+#[tauri::command]
+async fn tsnet_status(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+) -> Result<BuiltinTsnetStatus, String> {
+    Ok(tsnet.status(&app).await)
+}
+
+#[tauri::command]
+async fn tsnet_start(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    auth_key: Option<String>,
+    hostname: Option<String>,
+) -> Result<BuiltinTsnetStatus, String> {
+    tsnet.start(&app, auth_key, hostname).await
+}
+
+#[tauri::command]
+async fn tsnet_login_window(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+) -> Result<ActionResult, String> {
+    tsnet.start_and_open_login_window(&app).await
+}
+
+#[tauri::command]
+async fn tsnet_logout(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+) -> Result<ActionResult, String> {
+    tsnet.logout(&app).await
+}
+
+#[tauri::command]
+async fn tsnet_open_tunnel(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    target_ip: String,
+) -> Result<TunnelOpenResult, String> {
+    tsnet.open_tunnel(&app, &target_ip).await
+}
+
+#[tauri::command]
+async fn tsnet_close_tunnel(app: AppHandle, tsnet: State<'_, TsnetManager>) -> Result<(), String> {
+    tsnet.close_tunnel(&app).await
+}
+
+#[tauri::command]
+async fn tsnet_set_host_bridge(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    enabled: bool,
+) -> Result<ActionResult, String> {
+    tsnet.set_host_bridge(&app, enabled).await
+}
+
+// --- Built-in Moonlight Streaming & Pairing Engine (Zero External Moonlight Required) ---
+
+#[tauri::command]
+fn builtin_is_paired(app: AppHandle, target_ip: String) -> bool {
+    stream_engine::is_host_paired(&app, &target_ip)
+}
+
+#[tauri::command]
+fn builtin_paired_hosts(app: AppHandle) -> Vec<String> {
+    stream_engine::list_paired_host_keys(&app)
+}
+
+#[tauri::command]
+fn builtin_unpair_local(app: AppHandle, target_ip: String) -> Result<ActionResult, String> {
+    stream_engine::unpair_local_host(&app, &target_ip)
+}
+
+#[tauri::command]
+async fn builtin_pair_host(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    target_ip: String,
+    use_tsnet: bool,
+    api_port: Option<u16>,
+    api_username: Option<String>,
+    api_password: Option<String>,
+    client_name: Option<String>,
+) -> Result<BuiltinPairResult, String> {
+    let auto_creds = match (api_username, api_password) {
+        (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => Some((
+            api_port.unwrap_or(47990),
+            u,
+            p,
+            client_name.unwrap_or_else(|| "TailStream".to_string()),
+        )),
+        _ => None,
+    };
+    stream_engine::pair_host_builtin(app, &tsnet, target_ip, use_tsnet, auto_creds).await
+}
+
+#[tauri::command]
+async fn builtin_list_apps(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    target_ip: String,
+    use_tsnet: bool,
+) -> Result<Vec<BuiltinAppEntry>, String> {
+    stream_engine::list_apps_builtin(&app, &tsnet, &target_ip, use_tsnet).await
+}
+
+#[tauri::command]
+async fn builtin_start_stream(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
+    request: BuiltinStreamStartRequest,
+) -> Result<BuiltinStreamSession, String> {
+    stream_engine::start_builtin_stream(app, &tsnet, &engine, request).await
+}
+
+#[tauri::command]
+async fn builtin_stop_stream(engine: State<'_, StreamEngine>) -> Result<(), String> {
+    engine.stop_active().await;
+    Ok(())
+}
+
+// --- Host Deployment, Fallback & System Tuning ---
 
 #[tauri::command]
 async fn run_one_click_deploy(app: AppHandle, request: DeployRequest) -> DeploySummary {
@@ -74,16 +238,31 @@ fn get_proxy_bypass_rules() -> String {
     actions::get_proxy_bypass_rules()
 }
 
-// --- In-App Native Apollo/Sunshine & Tailscale Auth Integration (Zero External Browser) ---
+// --- In-App Native Apollo/Sunshine API (routes via built-in tsnet when remote) ---
 
 #[tauri::command]
 async fn inspect_host_console(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
     target: String,
     port: u16,
     username: String,
     password: String,
 ) -> Result<HostConsoleSnapshot, String> {
-    host_api::inspect_host_console(target, port, username, password).await
+    let mut connect = target.clone();
+    if target.trim().starts_with("100.") {
+        let st = tsnet.status(&app).await;
+        if st.backend_state == "Running" {
+            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
+                if t.ok {
+                    connect = t.local_ip;
+                }
+            }
+        }
+    }
+    let mut res = host_api::inspect_host_console(connect, port, username, password).await?;
+    res.target = target;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -108,6 +287,8 @@ async fn init_or_update_host_credentials(
 
 #[tauri::command]
 async fn submit_host_pin(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
     target: String,
     port: u16,
     username: String,
@@ -115,7 +296,18 @@ async fn submit_host_pin(
     pin: String,
     client_name: String,
 ) -> Result<ActionResult, String> {
-    host_api::submit_host_pin(target, port, username, password, pin, client_name).await
+    let mut connect = target.clone();
+    if target.trim().starts_with("100.") {
+        let st = tsnet.status(&app).await;
+        if st.backend_state == "Running" {
+            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
+                if t.ok {
+                    connect = t.local_ip;
+                }
+            }
+        }
+    }
+    host_api::submit_host_pin(connect, port, username, password, pin, client_name).await
 }
 
 #[tauri::command]
@@ -131,13 +323,26 @@ async fn auto_pair_in_app(
 
 #[tauri::command]
 async fn unpair_host_client(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
     target: String,
     port: u16,
     username: String,
     password: String,
     uuid: String,
 ) -> Result<ActionResult, String> {
-    host_api::unpair_host_client(target, port, username, password, uuid).await
+    let mut connect = target.clone();
+    if target.trim().starts_with("100.") {
+        let st = tsnet.status(&app).await;
+        if st.backend_state == "Running" {
+            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
+                if t.ok {
+                    connect = t.local_ip;
+                }
+            }
+        }
+    }
+    host_api::unpair_host_client(connect, port, username, password, uuid).await
 }
 
 #[tauri::command]
@@ -153,12 +358,25 @@ async fn set_host_remote_api_access(
 
 #[tauri::command]
 async fn restart_host_via_api(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
     target: String,
     port: u16,
     username: String,
     password: String,
 ) -> Result<ActionResult, String> {
-    host_api::restart_host_via_api(target, port, username, password).await
+    let mut connect = target.clone();
+    if target.trim().starts_with("100.") {
+        let st = tsnet.status(&app).await;
+        if st.backend_state == "Running" {
+            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
+                if t.ok {
+                    connect = t.local_ip;
+                }
+            }
+        }
+    }
+    host_api::restart_host_via_api(connect, port, username, password).await
 }
 
 #[tauri::command]
@@ -205,12 +423,28 @@ fn delete_host_profile(app: AppHandle, host_id: String) -> Result<AppConfig, Str
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(TsnetManager::new())
+        .manage(StreamEngine::new())
         .invoke_handler(tauri::generate_handler![
             get_system_snapshot,
             run_tailscale_ping,
             probe_host_ports,
+            tsnet_status,
+            tsnet_start,
+            tsnet_login_window,
+            tsnet_logout,
+            tsnet_open_tunnel,
+            tsnet_close_tunnel,
+            tsnet_set_host_bridge,
+            builtin_is_paired,
+            builtin_paired_hosts,
+            builtin_unpair_local,
+            builtin_pair_host,
+            builtin_list_apps,
+            builtin_start_stream,
+            builtin_stop_stream,
             run_one_click_deploy,
             launch_stream,
             pair_host,
@@ -235,6 +469,17 @@ pub fn run() {
             upsert_host_profile,
             delete_host_profile
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TailStream application");
+        .build(tauri::generate_context!())
+        .expect("error while building TailStream application");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            let tsnet = handle.state::<TsnetManager>();
+            let engine = handle.state::<StreamEngine>();
+            tauri::async_runtime::block_on(async {
+                engine.stop_active().await;
+                tsnet.shutdown().await;
+            });
+        }
+    });
 }

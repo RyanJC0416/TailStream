@@ -17,18 +17,27 @@ jobs:
         include:
           - name: macos-aarch64
             os: macos-latest
+            goos: darwin
+            goarch: arm64
+            sidecar: tailstream-tsnet-aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
             tauri_args: "--target aarch64-apple-darwin"
             artifact_paths: |
               src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: macos-x64
             os: macos-latest
+            goos: darwin
+            goarch: amd64
+            sidecar: tailstream-tsnet-x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
             tauri_args: "--target x86_64-apple-darwin"
             artifact_paths: |
               src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           - name: windows-x64
             os: windows-latest
+            goos: windows
+            goarch: amd64
+            sidecar: tailstream-tsnet-x86_64-pc-windows-msvc.exe
             rust_target: x86_64-pc-windows-msvc
             tauri_args: ""
             artifact_paths: |
@@ -41,12 +50,22 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tsnet-core/go.mod
+          cache-dependency-path: tsnet-core/go.sum
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+      - name: Build built-in tsnet sidecar
+        shell: bash
+        working-directory: tsnet-core
+        run: |
+          mkdir -p ../src-tauri/binaries
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o ../src-tauri/binaries/${{ matrix.sidecar }} .
       - run: npm ci
       - name: Run Rust unit tests
         working-directory: src-tauri
@@ -84,5 +103,5 @@ jobs:
           else
             gh release create "$TAG" artifacts/* \
               --title "TailStream ${TAG}" \
-              --notes "Cross-platform TailStream installers for macOS (Apple Silicon & Intel .dmg) and Windows (x64 .exe / .msi)."
+              --notes "All-in-one TailStream ${TAG} (built-in Tailscale tsnet + built-in Moonlight WebCodecs player + Apollo/Sunshine Host Mode) for macOS (.dmg) and Windows (.exe / .msi)."
           fi

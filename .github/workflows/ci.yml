@@ -11,7 +11,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            sidecar: tailstream-tsnet-aarch64-apple-darwin
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            sidecar: tailstream-tsnet-x86_64-pc-windows-msvc.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,10 +27,20 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tsnet-core/go.mod
+          cache-dependency-path: tsnet-core/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+      - name: Build built-in tsnet sidecar
+        shell: bash
+        working-directory: tsnet-core
+        run: |
+          mkdir -p ../src-tauri/binaries
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o ../src-tauri/binaries/${{ matrix.sidecar }} .
       - run: npm ci
       - run: npm run build
       - name: Rust unit tests & compilation check

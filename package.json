@@ -1,8 +1,8 @@
 {
   "name": "tailstream",
   "private": true,
-  "version": "1.0.0",
-  "description": "Cross-platform Tailscale + Moonlight + Apollo/Sunshine one-click deployer, diagnostics, and streaming deck",
+  "version": "2.0.0",
+  "description": "All-in-one cross-platform remote desktop & game streaming app powered by built-in Tailscale (tsnet), Moonlight protocol, and Apollo/Sunshine",
   "type": "module",
   "scripts": {
     "dev": "vite",

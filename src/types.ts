@@ -41,6 +41,67 @@ export interface TailscaleInfo {
   peers: TailscalePeer[];
 }
 
+export interface BuiltinTsnetStatus {
+  sidecarAvailable: boolean;
+  started: boolean;
+  backendState: string;
+  authUrl: string;
+  selfIp: string;
+  hostName: string;
+  dnsName: string;
+  online: boolean;
+  peers: TailscalePeer[];
+  tunnelTarget: string;
+  tunnelReady: boolean;
+  tunnelErrors: string[];
+  hostBridgeEnabled: boolean;
+  hostBridgeErrors: string[];
+  error: string | null;
+}
+
+export interface BuiltinAppEntry {
+  id: number;
+  title: string;
+  isHdrSupported: boolean;
+  coverDataUrl: string | null;
+}
+
+export interface BuiltinStreamStartRequest {
+  targetIp: string;
+  appId: number;
+  appTitle: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  codec: string;
+  useTsnet: boolean;
+}
+
+export interface BuiltinStreamSession {
+  wsUrl: string;
+  targetIp: string;
+  appTitle: string;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  audioSampleRate: number;
+  audioChannels: number;
+  routedViaTsnet: boolean;
+}
+
+export interface BuiltinPairResult {
+  ok: boolean;
+  pin: string;
+  message: string;
+}
+
+export interface PairPinEvent {
+  targetIp: string;
+  pin: string;
+}
+
 export interface WindowsHostHealth {
   wingetInstalled: boolean;
   sudovdaInstalled: boolean;

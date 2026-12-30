@@ -1,71 +1,67 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
-  KeyRound,
   Languages,
-  LayoutDashboard,
   LifeBuoy,
+  LogOut,
   Monitor,
   RefreshCw,
-  Rocket,
+  Server,
   Zap,
 } from "lucide-react";
 import { api } from "./api";
-import { ConsoleTab } from "./components/ConsoleTab";
-import { DeployTab } from "./components/DeployTab";
+import { DevicesHomeTab } from "./components/DevicesHomeTab";
 import { DoctorTab } from "./components/DoctorTab";
-import { HostsTab } from "./components/HostsTab";
-import { OverviewTab } from "./components/OverviewTab";
+import { HostModeTab } from "./components/HostModeTab";
 import { RescueTab } from "./components/RescueTab";
+import { StreamViewer } from "./components/StreamViewer";
 import { getDict } from "./i18n";
 import {
   AppConfig,
-  AppRole,
+  BuiltinStreamSession,
+  BuiltinTsnetStatus,
   DeployLogEvent,
   DeployRequest,
-  DeployStepEvent,
-  DeploySummary,
   HostEngine,
   HostProfile,
   Language,
-  StreamLaunchRequest,
   SystemSnapshot,
 } from "./types";
 
-type TabId = "overview" | "deploy" | "hosts" | "console" | "doctor" | "rescue";
+type TabId = "devices" | "host" | "doctor" | "rescue";
 
 const DEFAULT_CONFIG: AppConfig = {
   language: "zh",
-  role: "client",
+  role: "dual",
   preferredEngine: "apollo",
   hosts: [],
 };
 
 export function App() {
-  const [tab, setTab] = useState<TabId>("overview");
+  const [tab, setTab] = useState<TabId>("devices");
   const [snapshot, setSnapshot] = useState<SystemSnapshot | null>(null);
+  const [tsnet, setTsnet] = useState<BuiltinTsnetStatus | null>(null);
+  const [pairedKeys, setPairedKeys] = useState<string[]>([]);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [refreshing, setRefreshing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Deploy state
+  // Active Built-in Fullscreen Remote Desktop Stream!
+  const [activeStream, setActiveStream] = useState<{
+    session: BuiltinStreamSession;
+    hostLabel: string;
+  } | null>(null);
+
+  // Host setup logs
   const [deploying, setDeploying] = useState(false);
   const [deployLogs, setDeployLogs] = useState<DeployLogEvent[]>([]);
-  const [deploySteps, setDeploySteps] = useState<Record<string, DeployStepEvent>>({});
-  const [deploySummary, setDeploySummary] = useState<DeploySummary | null>(null);
 
-  // Cross-tab context
-  const [consoleTarget, setConsoleTarget] = useState<{
-    ip: string;
-    port: number;
-    username: string;
-  } | null>(null);
+  // Doctor quick target
   const [doctorTarget, setDoctorTarget] = useState("");
   const [doctorAutoRun, setDoctorAutoRun] = useState<"ping" | "probe" | null>(null);
 
-  // Toast feedback
+  // Toast
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
-
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
   }, []);
@@ -79,11 +75,17 @@ export function App() {
   const lang: Language = config.language === "en" ? "en" : "zh";
   const t = getDict(lang);
 
-  const refreshSnapshot = useCallback(async () => {
+  const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const snap = await api.getSystemSnapshot();
+      const [snap, ts, paired] = await Promise.all([
+        api.getSystemSnapshot(),
+        api.tsnetStatus().catch(() => null),
+        api.builtinPairedHosts().catch(() => []),
+      ]);
       setSnapshot(snap);
+      if (ts) setTsnet(ts);
+      setPairedKeys(paired);
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -96,28 +98,28 @@ export function App() {
       .getAppConfig()
       .then((cfg) => setConfig(cfg))
       .catch(() => {});
-    refreshSnapshot();
+    refreshAll();
 
     let unlistenLog: (() => void) | null = null;
-    let unlistenStep: (() => void) | null = null;
-
     api.onDeployLog((ev) => {
       setDeployLogs((prev) => [...prev.slice(-400), ev]);
     }).then((fn) => {
       unlistenLog = fn;
     });
 
-    api.onDeployStep((ev) => {
-      setDeploySteps((prev) => ({ ...prev, [ev.stepId]: ev }));
-    }).then((fn) => {
-      unlistenStep = fn;
-    });
+    // Periodically refresh built-in tsnet status every 6s when signing in / discovering peers
+    const poll = setInterval(() => {
+      api
+        .tsnetStatus()
+        .then((ts) => setTsnet(ts))
+        .catch(() => {});
+    }, 6000);
 
     return () => {
       unlistenLog?.();
-      unlistenStep?.();
+      clearInterval(poll);
     };
-  }, [refreshSnapshot]);
+  }, [refreshAll]);
 
   const toggleLanguage = async () => {
     const next: Language = lang === "zh" ? "en" : "zh";
@@ -129,33 +131,41 @@ export function App() {
     }
   };
 
-  const handleUpdatePrefs = async (role: AppRole, preferredEngine: HostEngine) => {
+  const handleSaveHost = async (profile: HostProfile) => {
     try {
-      const updated = await api.updateAppPreferences({ role, preferredEngine });
+      const updated = await api.upsertHostProfile(profile);
       setConfig(updated);
-    } catch {
-      setConfig((prev) => ({ ...prev, role, preferredEngine }));
+      notify(lang === "zh" ? `已保存设备 ${profile.name}` : `Saved ${profile.name}`);
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
+
+  const handleDeleteHost = async (hostId: string) => {
+    try {
+      const updated = await api.deleteHostProfile(hostId);
+      setConfig(updated);
+      notify(lang === "zh" ? "已移除设备" : "Removed device");
+    } catch (e) {
+      notify(String(e), true);
     }
   };
 
   const handleRunDeploy = async (req: DeployRequest) => {
     setDeploying(true);
-    setDeploySteps({});
-    setDeploySummary(null);
     try {
       const summary = await api.runOneClickDeploy(req);
-      setDeploySummary(summary);
       notify(
         summary.ok
           ? lang === "zh"
-            ? "一键部署完成"
-            : "One-click deploy completed"
+            ? "本机主机环境配置完成"
+            : "Host setup completed"
           : lang === "zh"
-            ? "部署存在错误，请查看日志"
-            : "Deploy finished with errors",
+            ? "配置存在错误，请查看日志"
+            : "Setup finished with errors",
         !summary.ok,
       );
-      await refreshSnapshot();
+      await refreshAll();
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -163,73 +173,9 @@ export function App() {
     }
   };
 
-  const handleTailscaleToggle = async (up: boolean) => {
-    setBusyAction("tailscale");
-    try {
-      const res = await api.setTailscaleState(up);
-      notify(res.message, !res.ok);
-      await refreshSnapshot();
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleOpenMoonlight = async () => {
-    setBusyAction("open_ml");
-    try {
-      const res = await api.openMoonlight();
-      notify(res.message, !res.ok);
-      await refreshSnapshot();
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleKillMoonlight = async () => {
-    setBusyAction("kill_ml");
-    try {
-      const res = await api.killMoonlight();
-      notify(res.message, !res.ok);
-      await refreshSnapshot();
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleRestartHost = async (engine: HostEngine) => {
-    setBusyAction("restart_host");
-    try {
-      const res = await api.restartHost(engine);
-      notify(res.message, !res.ok);
-      await refreshSnapshot();
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleOpenTsInAppLogin = async () => {
-    setBusyAction("ts_login");
-    try {
-      const res = await api.openTailscaleInAppLogin();
-      notify(res.message, !res.ok);
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleQuickFix = async (actionId: string) => {
     if (actionId === "go_deploy") {
-      setTab("deploy");
+      setTab("host");
       return;
     }
     if (actionId === "copy_proxy_rules") {
@@ -246,7 +192,7 @@ export function App() {
     try {
       const res = await api.runQuickFix(actionId);
       notify(res.message, !res.ok);
-      await refreshSnapshot();
+      await refreshAll();
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -254,31 +200,22 @@ export function App() {
     }
   };
 
-  const handleSaveHost = async (profile: HostProfile) => {
+  const handleTsnetLogout = async () => {
     try {
-      const updated = await api.upsertHostProfile(profile);
-      setConfig(updated);
-      notify(lang === "zh" ? `已保存主机 ${profile.name}` : `Saved host ${profile.name}`);
+      const res = await api.tsnetLogout();
+      notify(res.message);
+      await refreshAll();
     } catch (e) {
       notify(String(e), true);
     }
   };
 
-  const handleDeleteHost = async (hostId: string) => {
+  const handleRestartHost = async (engine: HostEngine) => {
+    setBusyAction("restart");
     try {
-      const updated = await api.deleteHostProfile(hostId);
-      setConfig(updated);
-      notify(lang === "zh" ? "已删除主机配置" : "Deleted host profile");
-    } catch (e) {
-      notify(String(e), true);
-    }
-  };
-
-  const handleLaunchStream = async (req: StreamLaunchRequest) => {
-    setBusyAction("stream");
-    try {
-      const res = await api.launchStream(req);
+      const res = await api.restartHost(engine);
       notify(res.message, !res.ok);
+      await refreshAll();
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -286,71 +223,121 @@ export function App() {
     }
   };
 
-  const handleFetchApps = async (ip: string): Promise<string[]> => {
+  const handleExitStream = async () => {
+    setActiveStream(null);
     try {
-      const apps = await api.fetchMoonlightApps(ip);
-      notify(
-        lang === "zh"
-          ? `读取到 ${apps.length} 个可串流应用`
-          : `Loaded ${apps.length} streamable app(s)`,
-      );
-      return apps;
-    } catch (e) {
-      notify(String(e), true);
-      return [];
+      await api.builtinStopStream();
+    } catch {
+      // ignore
     }
   };
 
+  // Full-window takeover when actively viewing a remote desktop!
+  if (activeStream) {
+    return (
+      <StreamViewer
+        session={activeStream.session}
+        hostLabel={activeStream.hostLabel}
+        lang={lang}
+        isMacClient={snapshot?.os === "macos"}
+        onExit={handleExitStream}
+      />
+    );
+  }
+
+  const tsnetRunning = tsnet?.backendState === "Running";
   const warnCount =
     snapshot?.diagnostics.filter((d) => d.severity === "warn" || d.severity === "error").length ?? 0;
-
-  const navItems: { id: TabId; label: string; icon: typeof LayoutDashboard; badge?: number }[] = [
-    { id: "overview", label: t.navOverview, icon: LayoutDashboard },
-    { id: "deploy", label: t.navDeploy, icon: Rocket },
-    { id: "hosts", label: t.navHosts, icon: Monitor },
-    { id: "console", label: t.navConsole, icon: KeyRound },
-    { id: "doctor", label: t.navDoctor, icon: Activity, badge: warnCount },
-    { id: "rescue", label: t.navRescue, icon: LifeBuoy },
-  ];
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">
-            <Zap size={18} />
+            <Zap size={19} />
           </div>
           <div>
             <div className="brand-title">TailStream</div>
-            <div className="brand-sub">v1.0.0 · Win & Mac</div>
+            <div className="brand-sub">v2.0 · All-in-One</div>
           </div>
         </div>
 
         <nav className="nav-list">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                className={`nav-btn ${tab === item.id ? "active" : ""}`}
-                onClick={() => setTab(item.id)}
-              >
-                <span className="nav-btn-left">
-                  <Icon size={16} />
-                  {item.label}
-                </span>
-                {item.badge ? <span className="nav-badge warn">{item.badge}</span> : null}
-              </button>
-            );
-          })}
+          <button
+            className={`nav-btn ${tab === "devices" ? "active" : ""}`}
+            onClick={() => setTab("devices")}
+          >
+            <span className="nav-btn-left">
+              <Monitor size={16} />
+              {lang === "zh" ? "远程控制" : "Devices"}
+            </span>
+            {tsnetRunning && (
+              <span className="nav-badge ok">{tsnet?.peers.filter((p) => p.online).length ?? 0}</span>
+            )}
+          </button>
+
+          <button
+            className={`nav-btn ${tab === "host" ? "active" : ""}`}
+            onClick={() => setTab("host")}
+          >
+            <span className="nav-btn-left">
+              <Server size={16} />
+              {lang === "zh" ? "本机被控" : "Host Mode"}
+            </span>
+            {tsnet?.hostBridgeEnabled && <span className="nav-badge ok">ON</span>}
+          </button>
+
+          <button
+            className={`nav-btn ${tab === "doctor" ? "active" : ""}`}
+            onClick={() => setTab("doctor")}
+          >
+            <span className="nav-btn-left">
+              <Activity size={16} />
+              {lang === "zh" ? "网络体检" : "Doctor"}
+            </span>
+            {warnCount > 0 && <span className="nav-badge warn">{warnCount}</span>}
+          </button>
+
+          <button
+            className={`nav-btn ${tab === "rescue" ? "active" : ""}`}
+            onClick={() => setTab("rescue")}
+          >
+            <span className="nav-btn-left">
+              <LifeBuoy size={16} />
+              {lang === "zh" ? "急救工具" : "Rescue"}
+            </span>
+          </button>
         </nav>
 
         <div className="sidebar-footer">
-          <div className="env-pill">
-            <strong>{snapshot?.hostname || "..."}</strong>
-            <span className="mono">
-              {snapshot?.tailscale.selfIp || (lang === "zh" ? "Tailscale 未上线" : "TS Offline")}
-            </span>
+          <div className="mesh-card">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <span className={`mesh-dot ${tsnetRunning ? "ok" : "warn"}`} />
+                <strong>{lang === "zh" ? "内置 Tailscale" : "Built-in Mesh"}</strong>
+              </div>
+              {tsnetRunning && (
+                <button
+                  className="btn btn-sm"
+                  style={{ padding: "2px 6px" }}
+                  onClick={handleTsnetLogout}
+                  title={lang === "zh" ? "退出内置组网账号" : "Sign out"}
+                >
+                  <LogOut size={11} />
+                </button>
+              )}
+            </div>
+            <div className="mono muted" style={{ fontSize: 11.5 }}>
+              {tsnetRunning
+                ? tsnet?.selfIp
+                : tsnet?.sidecarAvailable
+                  ? lang === "zh"
+                    ? "未登录（点设备页登录）"
+                    : "Not signed in"
+                  : lang === "zh"
+                    ? "核心初始化中..."
+                    : "Initializing..."}
+            </div>
           </div>
         </div>
       </aside>
@@ -358,9 +345,14 @@ export function App() {
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left">
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              {t.appTagline}
+            <span className="badge info mono">
+              {snapshot ? `${snapshot.os}/${snapshot.arch} · ${snapshot.hostname}` : "TailStream"}
             </span>
+            {tsnet?.hostBridgeEnabled && (
+              <span className="badge ok">
+                {lang === "zh" ? "本机可被远程控制" : "Host Bridge Active"}
+              </span>
+            )}
           </div>
           <div className="topbar-right">
             <button className="btn btn-sm" onClick={toggleLanguage}>
@@ -370,7 +362,7 @@ export function App() {
             <button
               className="btn btn-sm btn-primary"
               disabled={refreshing}
-              onClick={refreshSnapshot}
+              onClick={refreshAll}
             >
               <RefreshCw size={13} />
               {refreshing ? t.refreshing : t.refresh}
@@ -379,79 +371,37 @@ export function App() {
         </header>
 
         <main className="content-scroll">
-          {tab === "overview" && (
-            <OverviewTab
-              t={t}
+          {tab === "devices" && (
+            <DevicesHomeTab
               lang={lang}
               snapshot={snapshot}
-              busyAction={busyAction}
-              onQuickFix={handleQuickFix}
-              onNavigate={(next) => setTab(next as TabId)}
-              onTailscaleToggle={handleTailscaleToggle}
-              onOpenMoonlight={handleOpenMoonlight}
-              onKillMoonlight={handleKillMoonlight}
-              onOpenTsInAppLogin={handleOpenTsInAppLogin}
-            />
-          )}
-
-          {tab === "deploy" && (
-            <DeployTab
-              t={t}
-              lang={lang}
-              snapshot={snapshot}
+              tsnet={tsnet}
               config={config}
-              deploying={deploying}
-              logs={deployLogs}
-              steps={deploySteps}
-              summary={deploySummary}
-              onUpdatePrefs={handleUpdatePrefs}
-              onRunDeploy={handleRunDeploy}
-              onClearLogs={() => setDeployLogs([])}
-            />
-          )}
-
-          {tab === "hosts" && (
-            <HostsTab
-              t={t}
-              lang={lang}
-              snapshot={snapshot}
-              config={config}
-              busyAction={busyAction}
+              pairedKeys={pairedKeys}
+              onRefreshAll={refreshAll}
               onSaveHost={handleSaveHost}
               onDeleteHost={handleDeleteHost}
-              onStream={handleLaunchStream}
-              onFetchApps={handleFetchApps}
-              onOpenInConsole={(h) => {
-                setConsoleTarget({
-                  ip: h.ip,
-                  port: h.apiPort || 47990,
-                  username: h.apiUsername || "admin",
-                });
-                setTab("console");
-              }}
+              onEnterStream={(session, hostLabel) => setActiveStream({ session, hostLabel })}
               onQuickPing={(ip) => {
                 setDoctorTarget(ip);
                 setDoctorAutoRun("ping");
                 setTab("doctor");
               }}
-              onQuickProbe={(ip) => {
-                setDoctorTarget(ip);
-                setDoctorAutoRun("probe");
-                setTab("doctor");
-              }}
+              onNotify={notify}
             />
           )}
 
-          {tab === "console" && (
-            <ConsoleTab
-              t={t}
+          {tab === "host" && (
+            <HostModeTab
               lang={lang}
               snapshot={snapshot}
-              config={config}
-              initialTarget={consoleTarget}
+              tsnet={tsnet}
+              deploying={deploying}
+              deployLogs={deployLogs}
+              onRunDeploy={handleRunDeploy}
+              onClearLogs={() => setDeployLogs([])}
+              onRefreshAll={refreshAll}
               onNotify={notify}
-              onRefreshSnapshot={refreshSnapshot}
-              onStream={handleLaunchStream}
             />
           )}
 
@@ -475,22 +425,30 @@ export function App() {
               lang={lang}
               snapshot={snapshot}
               busyAction={busyAction}
-              onKillMoonlight={handleKillMoonlight}
-              onOpenMoonlight={handleOpenMoonlight}
+              onKillMoonlight={async () => {
+                const res = await api.killMoonlight();
+                notify(res.message, !res.ok);
+                refreshAll();
+              }}
+              onOpenMoonlight={async () => {
+                const res = await api.openMoonlight();
+                notify(res.message, !res.ok);
+              }}
               onRestartHost={handleRestartHost}
-              onTailscaleToggle={handleTailscaleToggle}
+              onTailscaleToggle={async (up) => {
+                const res = await api.setTailscaleState(up);
+                notify(res.message, !res.ok);
+                refreshAll();
+              }}
               onQuickFix={handleQuickFix}
             />
           )}
         </main>
       </div>
 
-      {toast && (
-        <div className={`toast ${toast.isError ? "error" : "ok"}`}>
-          <span>{toast.msg}</span>
-        </div>
-      )}
+      {toast && <div className={`toast ${toast.isError ? "error" : "ok"}`}>{toast.msg}</div>}
     </div>
   );
 }
+
 export default App;
