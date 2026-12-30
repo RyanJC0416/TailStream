@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::AppHandle;
+use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -308,25 +310,13 @@ impl TsnetManager {
             return Err("Built-in Tailscale did not return a login URL yet; retry in 2 seconds.".to_string());
         }
 
-        let parsed = st
-            .auth_url
-            .parse()
-            .map_err(|e| format!("Invalid AuthURL: {}", e))?;
-
-        if let Some(existing) = app.get_webview_window("tsnet-login") {
-            let _ = existing.close();
-        }
-
-        WebviewWindowBuilder::new(app, "tsnet-login", WebviewUrl::External(parsed))
-            .title("TailStream — Sign in to Tailscale")
-            .inner_size(520.0, 740.0)
-            .center()
-            .build()
-            .map_err(|e| format!("Failed opening in-app login window: {}", e))?;
+        app.opener()
+            .open_url(&st.auth_url, None::<&str>)
+            .map_err(|e| format!("Failed opening default browser for Tailscale login: {}", e))?;
 
         Ok(ActionResult {
             ok: true,
-            message: "Opened built-in Tailscale login inside TailStream".to_string(),
+            message: "Opened Tailscale sign-in in your default browser — finish clicking Connect to auto-join.".to_string(),
             output: Some(st.auth_url),
         })
     }

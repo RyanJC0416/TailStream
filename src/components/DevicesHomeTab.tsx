@@ -393,8 +393,8 @@ export function DevicesHomeTab({
             </div>
             <div className="muted" style={{ fontSize: 12.5 }}>
               {lang === "zh"
-                ? "无需安装外部 Tailscale，也不怕代理 TUN 冲突；直接在本 App 内完成登录与 P2P 直连。"
-                : "No external Tailscale app needed and immune to proxy TUN conflicts — connect natively inside TailStream."}
+                ? "点击右侧按钮将拉起系统默认浏览器完成 Tailscale 登录（复用浏览器账号免重输密码）；内置组网独立运行，与 Ferry 操控本机及代理完全共存。"
+                : "Opens your default browser for 1-click Tailscale sign-in; runs isolated inside TailStream so Ferry & proxies stay untouched."}
             </div>
             {showAuthKey && (
               <div className="btn-row" style={{ marginTop: 10 }}>
@@ -423,7 +423,7 @@ export function DevicesHomeTab({
               onClick={handleTsnetLoginWindow}
             >
               <Globe size={15} />
-              {lang === "zh" ? "App 内登录组网" : "Sign In In-App"}
+              {lang === "zh" ? "浏览器登录组网" : "Sign In via Browser"}
             </button>
             <button className="btn btn-sm" onClick={() => setShowAuthKey((v) => !v)}>
               <KeyRound size={13} />

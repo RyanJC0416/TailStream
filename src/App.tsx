@@ -107,13 +107,13 @@ export function App() {
       unlistenLog = fn;
     });
 
-    // Periodically refresh built-in tsnet status every 6s when signing in / discovering peers
+    // Poll built-in tsnet status every 2.5s so browser sign-in reflects immediately
     const poll = setInterval(() => {
       api
         .tsnetStatus()
         .then((ts) => setTsnet(ts))
         .catch(() => {});
-    }, 6000);
+    }, 2500);
 
     return () => {
       unlistenLog?.();

@@ -622,18 +622,19 @@ pub fn build_diagnostics(
         });
     }
 
-    // 2. Ferry built-in tsnet conflict (macOS real-world issue!)
-    if tailscale.ferry_tsnet_conflict {
+    // 2. Ferry coexistence check (macOS): TailStream v2 uses isolated built-in tsnet,
+    // so Ferry controlling this Mac coexists cleanly with zero port or routing conflict!
+    if tailscale.ferry_detected {
         items.push(DiagnosticItem {
-            id: "ferry_tsnet_conflict".into(),
-            severity: Severity::Warn,
-            title_zh: "检测到 Ferry 内置 Tailscale（用户态 tsnet），独立 Moonlight 无法复用".into(),
-            title_en: "Ferry built-in Tailscale (tsnet) detected — Moonlight cannot use it".into(),
-            detail_zh: "Ferry 为沙盒应用，内置 Tailscale 仅限其进程内部使用，不会创建系统级 100.64.0.0/10 路由。".into(),
-            detail_en: "Ferry embeds userspace tsnet without creating OS-level 100.64.0.0/10 routes for external apps like Moonlight.".into(),
-            fix_hint_zh: Some("开启官方 Tailscale.app 即可与 Ferry 共存，让 Moonlight 直连 100.x。".into()),
-            fix_hint_en: Some("Start official Tailscale.app (can coexist with Ferry) so Moonlight can reach 100.x.".into()),
-            quick_action: Some("tailscale_up".into()),
+            id: "ferry_coexist_ok".into(),
+            severity: Severity::Ok,
+            title_zh: "Ferry 远程操控本机完全兼容（运行中）".into(),
+            title_en: "Ferry remote control of this Mac is fully compatible (running)".into(),
+            detail_zh: "FerryHelper 正常运行；TailStream v2 使用独立内置 tsnet 与 Moonlight 协议栈，不占用 5900/22 端口，不改动系统路由，与 Ferry 双向完全共存。".into(),
+            detail_en: "FerryHelper is active. TailStream v2 runs an isolated built-in tsnet & Moonlight stack without touching ports 5900/22 or OS routes.".into(),
+            fix_hint_zh: None,
+            fix_hint_en: None,
+            quick_action: None,
         });
     }
 
@@ -798,16 +799,16 @@ pub fn build_diagnostics(
         });
     }
 
-    // Check if /Applications/Ferry.app exists even when not actively conflicting
+    // Check if /Applications/Ferry.app exists even when not currently running
     #[cfg(target_os = "macos")]
-    if !tailscale.ferry_tsnet_conflict && file_exists("/Applications/Ferry.app") && !tailscale.ferry_detected {
+    if file_exists("/Applications/Ferry.app") && !tailscale.ferry_detected {
         items.push(DiagnosticItem {
             id: "ferry_installed_note".into(),
             severity: Severity::Info,
-            title_zh: "本机已安装 Ferry（当前未冲突）".into(),
-            title_en: "Ferry detected on disk (no active conflict)".into(),
-            detail_zh: "官方 Tailscale 与 Ferry 内置节点可共存，Moonlight 始终依赖官方 Tailscale 路由。".into(),
-            detail_en: "Official Tailscale and Ferry can coexist; Moonlight always requires official Tailscale routes.".into(),
+            title_zh: "本机已安装 Ferry（当前未运行，随时可与 TailStream 共存）".into(),
+            title_en: "Ferry installed (idle — fully compatible with TailStream)".into(),
+            detail_zh: "其他设备通过 Ferry 操控本机时，与 TailStream 控制远程 Windows 互不干扰。".into(),
+            detail_en: "Other devices controlling this Mac via Ferry coexist cleanly with TailStream.".into(),
             fix_hint_zh: None,
             fix_hint_en: None,
             quick_action: None,
