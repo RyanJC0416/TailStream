@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0e7490"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#bg)"/>
+  <rect x="72" y="72" width="880" height="880" rx="190" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="6"/>
+
+  <!-- Stylized monitor frame -->
+  <rect x="196" y="218" width="632" height="412" rx="46" fill="rgba(15,23,42,0.72)" stroke="url(#screen)" stroke-width="24"/>
+  <rect x="386" y="672" width="252" height="32" rx="16" fill="url(#beam)" opacity="0.9"/>
+  <rect x="484" y="630" width="56" height="54" rx="10" fill="url(#beam)" opacity="0.85"/>
+
+  <!-- Tailscale-inspired mesh nodes + stream play signal inside display -->
+  <circle cx="332" cy="360" r="24" fill="#38bdf8"/>
+  <circle cx="332" cy="488" r="24" fill="#818cf8"/>
+  <circle cx="448" cy="424" r="28" fill="#e0f2fe"/>
+  <line x1="354" y1="372" x2="424" y2="412" stroke="#38bdf8" stroke-width="14" stroke-linecap="round"/>
+  <line x1="354" y1="476" x2="424" y2="436" stroke="#818cf8" stroke-width="14" stroke-linecap="round"/>
+  <line x1="332" y1="384" x2="332" y2="464" stroke="rgba(224,242,254,0.45)" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Low-latency stream arrow/play triangle -->
+  <path d="M 552 332 L 716 424 L 552 516 Z" fill="url(#beam)"/>
+  <path d="M 486 424 L 538 424" stroke="#e0f2fe" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Bottom accent dots -->
+  <circle cx="436" cy="788" r="14" fill="#38bdf8" opacity="0.9"/>
+  <circle cx="512" cy="788" r="14" fill="#a5b4fc" opacity="0.9"/>
+  <circle cx="588" cy="788" r="14" fill="#22d3ee" opacity="0.9"/>
+</svg>
