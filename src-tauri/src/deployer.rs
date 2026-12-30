@@ -359,7 +359,15 @@ async fn ensure_host(
         if !tap.success() {
             return Err(format!("brew tap LizardByte/homebrew failed: {}", tap.combined()));
         }
-        let install = run_cmd_streaming(app, &brew, &["install", "sunshine"], 600).await?;
+        // Homebrew 7+ requires trusting the tap (formula conflicts also inspect sibling formulae in the tap)
+        let _ = run_cmd_streaming(app, &brew, &["trust", "lizardbyte/homebrew"], 30).await;
+        let install = run_cmd_streaming(
+            app,
+            &brew,
+            &["install", "lizardbyte/homebrew/sunshine"],
+            600,
+        )
+        .await?;
         if !install.success() {
             return Err(format!("brew install sunshine failed: {}", install.combined()));
         }
