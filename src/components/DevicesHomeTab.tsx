@@ -128,6 +128,7 @@ export function DevicesHomeTab({
   const [search, setSearch] = useState("");
   const [presetId, setPresetId] = useState<string>("mbp1610");
   const [useBuiltinTsnet, setUseBuiltinTsnet] = useState(true);
+  const [hideSelfAndMobile, setHideSelfAndMobile] = useState(true);
   const [busyIp, setBusyIp] = useState<string | null>(null);
 
   // Expanded app lists per device IP
@@ -170,7 +171,34 @@ export function DevicesHomeTab({
     const map = new Map<string, UnifiedDevice>();
     const pairedSet = new Set(pairedKeys);
 
-    // 1. Saved manual hosts
+    const selfIps = new Set(
+      [tsnet?.selfIp, snapshot?.tailscale.selfIp]
+        .filter((x): x is string => Boolean(x && x.trim()))
+        .map((x) => x.trim()),
+    );
+    const selfNames = new Set(
+      [snapshot?.hostname, snapshot?.tailscale.selfHostName, tsnet?.hostName]
+        .filter((x): x is string => Boolean(x && x.trim()))
+        .map((x) => x.trim().toLowerCase().replace(/\.local$/, "")),
+    );
+    const curOs = (snapshot?.os || "").toLowerCase();
+
+    const shouldHidePeer = (ip: string, hostName: string, os: string): boolean => {
+      if (!hideSelfAndMobile) return false;
+      if (selfIps.has(ip.trim())) return true;
+      const peerOs = os.toLowerCase();
+      if (peerOs === "ios" || peerOs === "android") return true;
+      const norm = hostName.trim().toLowerCase().replace(/\.local$/, "");
+      const stripped = norm.replace(/^(ferry-|tailstream-)/, "");
+      if (selfNames.has(norm) || (stripped && selfNames.has(stripped))) {
+        if (!curOs || !peerOs || peerOs.includes(curOs) || curOs.includes(peerOs)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. Saved manual hosts (always shown)
     for (const h of config.hosts) {
       map.set(h.ip, {
         key: h.id,
@@ -187,6 +215,7 @@ export function DevicesHomeTab({
     // 2. Built-in tsnet peers (primary)
     for (const p of tsnet?.peers ?? []) {
       const existing = map.get(p.ip);
+      if (!existing && shouldHidePeer(p.ip, p.hostName, p.os || "")) continue;
       map.set(p.ip, {
         key: existing?.key || `ts-${p.id}`,
         name: existing?.name || p.hostName,
@@ -202,6 +231,7 @@ export function DevicesHomeTab({
     // 3. System Tailscale peers fallback
     for (const p of snapshot?.tailscale.peers ?? []) {
       if (map.has(p.ip)) continue;
+      if (shouldHidePeer(p.ip, p.hostName, p.os || "")) continue;
       map.set(p.ip, {
         key: `sys-${p.id}`,
         name: p.hostName,
@@ -226,7 +256,20 @@ export function DevicesHomeTab({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [config.hosts, tsnet?.peers, snapshot?.tailscale.peers, pairedKeys, search]);
+  }, [
+    config.hosts,
+    tsnet?.peers,
+    tsnet?.selfIp,
+    tsnet?.hostName,
+    snapshot?.tailscale.peers,
+    snapshot?.tailscale.selfIp,
+    snapshot?.tailscale.selfHostName,
+    snapshot?.hostname,
+    snapshot?.os,
+    pairedKeys,
+    search,
+    hideSelfAndMobile,
+  ]);
 
   const currentPreset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0];
 
@@ -511,14 +554,24 @@ export function DevicesHomeTab({
               {tsnet.peers.length} {lang === "zh" ? "台同网设备" : "peers"}
             </span>
           </div>
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={useBuiltinTsnet}
-              onChange={(e) => setUseBuiltinTsnet(e.target.checked)}
-            />
-            {lang === "zh" ? "串流走内置 tsnet 隧道（推荐）" : "Route streams via built-in tsnet"}
-          </label>
+          <div className="btn-row" style={{ gap: 14 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={hideSelfAndMobile}
+                onChange={(e) => setHideSelfAndMobile(e.target.checked)}
+              />
+              {lang === "zh" ? "屏蔽本机与手机" : "Hide self & mobile"}
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={useBuiltinTsnet}
+                onChange={(e) => setUseBuiltinTsnet(e.target.checked)}
+              />
+              {lang === "zh" ? "串流走内置 tsnet 隧道（推荐）" : "Route streams via built-in tsnet"}
+            </label>
+          </div>
         </div>
       )}
 
