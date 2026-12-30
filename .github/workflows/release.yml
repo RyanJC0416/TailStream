@@ -88,7 +88,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: List built installers
-        run: ls -lh artifacts/
+        run: find artifacts -type f -exec ls -lh {} +
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -98,10 +98,15 @@ jobs:
             VERSION=$(node -p "require('./package.json').version")
             TAG="v${VERSION}"
           fi
+          FILES=()
+          while IFS= read -r -d '' f; do
+            FILES+=("$f")
+          done < <(find artifacts -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' \) -print0)
+          echo "Uploading ${#FILES[@]} files: ${FILES[*]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* --clobber
+            gh release upload "$TAG" "${FILES[@]}" --clobber
           else
-            gh release create "$TAG" artifacts/* \
+            gh release create "$TAG" "${FILES[@]}" \
               --title "TailStream ${TAG}" \
               --notes "All-in-one TailStream ${TAG} (built-in Tailscale tsnet + built-in Moonlight WebCodecs player + Apollo/Sunshine Host Mode) for macOS (.dmg) and Windows (.exe / .msi)."
           fi

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"tailscale.com/client/local"
+	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
@@ -44,6 +45,7 @@ type PeerDTO struct {
 }
 
 type StatusDTO struct {
+	SidecarAvailable  bool      `json:"sidecarAvailable"`
 	Started           bool      `json:"started"`
 	BackendState      string    `json:"backendState"`
 	AuthURL           string    `json:"authUrl"`
@@ -180,29 +182,44 @@ func (d *Daemon) startServer(authKey, customHostname string) error {
 	d.authURL = ""
 	d.mu.Unlock()
 
-	// Kick off interactive login watcher if needed so AuthURL populates promptly.
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// Watch IPN bus for BrowseToURL / Running transitions and trigger interactive login ONCE.
+	go func(hasAuthKey bool) {
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		for i := 0; i < 20; i++ {
-			st, err := lc.StatusWithoutPeers(ctx)
-			if err == nil && st != nil {
-				if st.AuthURL != "" {
+
+		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
+		if err != nil {
+			return
+		}
+		defer watcher.Close()
+
+		loginTriggered := false
+		for {
+			n, err := watcher.Next()
+			if err != nil {
+				return
+			}
+			if n.BrowseToURL != nil && *n.BrowseToURL != "" {
+				d.mu.Lock()
+				d.authURL = *n.BrowseToURL
+				d.mu.Unlock()
+			}
+			if n.State != nil {
+				if *n.State == ipn.Running {
 					d.mu.Lock()
-					d.authURL = st.AuthURL
+					d.authURL = ""
 					d.mu.Unlock()
-					return
-				}
-				if st.BackendState == "Running" {
-					return
-				}
-				if st.BackendState == "NeedsLogin" {
-					_ = lc.StartLoginInteractive(ctx)
+				} else if *n.State == ipn.NeedsLogin && !hasAuthKey && !loginTriggered {
+					loginTriggered = true
+					go func() {
+						lctx, lcancel := context.WithTimeout(context.Background(), 20*time.Second)
+						defer lcancel()
+						_ = lc.StartLoginInteractive(lctx)
+					}()
 				}
 			}
-			time.Sleep(500 * time.Millisecond)
 		}
-	}()
+	}(strings.TrimSpace(authKey) != "")
 
 	return nil
 }
@@ -215,21 +232,22 @@ func (d *Daemon) getStatus(ctx context.Context) StatusDTO {
 	cachedAuthURL := d.authURL
 	var tunnelTarget string
 	var tunnelReady bool
-	var tunnelErrors []string
+	tunnelErrors := []string{}
 	if d.tunnel != nil {
 		tunnelTarget = d.tunnel.targetIP
 		tunnelReady = len(d.tunnel.closers) > 0
-		tunnelErrors = append([]string(nil), d.tunnel.errors...)
+		tunnelErrors = append(tunnelErrors, d.tunnel.errors...)
 	}
 	var hostBridgeEnabled bool
-	var hostBridgeErrors []string
+	hostBridgeErrors := []string{}
 	if d.hostBridge != nil {
 		hostBridgeEnabled = len(d.hostBridge.closers) > 0
-		hostBridgeErrors = append([]string(nil), d.hostBridge.errors...)
+		hostBridgeErrors = append(hostBridgeErrors, d.hostBridge.errors...)
 	}
 	d.mu.Unlock()
 
 	dto := StatusDTO{
+		SidecarAvailable:  true,
 		Started:           started,
 		BackendState:      "Stopped",
 		AuthURL:           cachedAuthURL,

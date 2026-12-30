@@ -469,7 +469,7 @@ export function DevicesHomeTab({
 
           <select
             className="select"
-            style={{ width: 225 }}
+            style={{ width: 255 }}
             value={presetId}
             onChange={(e) => setPresetId(e.target.value)}
             title={lang === "zh" ? "默认串流画质" : "Default Stream Quality"}

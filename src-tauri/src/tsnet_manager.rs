@@ -1,6 +1,6 @@
 use crate::models::{ActionResult, PingResult, TailscalePeer};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,8 +13,16 @@ use tokio::sync::Mutex;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct BuiltinTsnetStatus {
     pub sidecar_available: bool,
     pub started: bool,
@@ -24,11 +32,14 @@ pub struct BuiltinTsnetStatus {
     pub host_name: String,
     pub dns_name: String,
     pub online: bool,
+    #[serde(deserialize_with = "null_to_default")]
     pub peers: Vec<TailscalePeer>,
     pub tunnel_target: String,
     pub tunnel_ready: bool,
+    #[serde(deserialize_with = "null_to_default")]
     pub tunnel_errors: Vec<String>,
     pub host_bridge_enabled: bool,
+    #[serde(deserialize_with = "null_to_default")]
     pub host_bridge_errors: Vec<String>,
     pub error: Option<String>,
 }
@@ -136,6 +147,7 @@ impl TsnetManager {
         );
 
         let mut cmd = Command::new(&bin);
+        cmd.env_remove("GODEBUG");
         cmd.arg("--state-dir")
             .arg(&state_dir)
             .arg("--hostname")
@@ -149,6 +161,16 @@ impl TsnetManager {
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        // Propagate OS system proxy (macOS scutil / Windows Internet Settings) if env proxy isn't set,
+        // so built-in tsnet can reach controlplane.tailscale.com seamlessly when launched as a GUI app.
+        if std::env::var("HTTPS_PROXY").is_err() && std::env::var("https_proxy").is_err() {
+            if let Some(proxy_url) = detect_system_http_proxy().await {
+                cmd.env("HTTPS_PROXY", &proxy_url);
+                cmd.env("HTTP_PROXY", &proxy_url);
+                cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
+            }
         }
 
         let mut child = cmd
@@ -266,8 +288,8 @@ impl TsnetManager {
 
     pub async fn start_and_open_login_window(&self, app: &AppHandle) -> Result<ActionResult, String> {
         let mut st = self.start(app, None, None).await?;
-        // Poll briefly up to 6s until AuthURL appears or already Running
-        for _ in 0..12 {
+        // Poll up to 15s until AuthURL appears or already Running
+        for _ in 0..30 {
             if st.backend_state == "Running" {
                 return Ok(ActionResult {
                     ok: true,
@@ -431,6 +453,67 @@ impl TsnetManager {
     }
 }
 
+async fn detect_system_http_proxy() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = crate::utils::run_cmd("scutil", &["--proxy"], 3).await.ok()?;
+        let mut https_on = false;
+        let mut http_on = false;
+        let mut https_host = String::new();
+        let mut https_port = String::new();
+        let mut http_host = String::new();
+        let mut http_port = String::new();
+        for line in out.stdout.lines() {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "HTTPSEnable" => https_on = val == "1",
+                "HTTPEnable" => http_on = val == "1",
+                "HTTPSProxy" => https_host = val.to_string(),
+                "HTTPSPort" => https_port = val.to_string(),
+                "HTTPProxy" => http_host = val.to_string(),
+                "HTTPPort" => http_port = val.to_string(),
+                _ => {}
+            }
+        }
+        if https_on && !https_host.is_empty() && !https_port.is_empty() {
+            return Some(format!("http://{}:{}", https_host, https_port));
+        }
+        if http_on && !http_host.is_empty() && !http_port.is_empty() {
+            return Some(format!("http://{}:{}", http_host, http_port));
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::utils::run_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "$p = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -ErrorAction SilentlyContinue; if ($p.ProxyEnable -eq 1 -and $p.ProxyServer) { Write-Output $p.ProxyServer }",
+            ],
+            4,
+        )
+        .await
+        .ok()?;
+        let raw = out.stdout.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            Some(raw.to_string())
+        } else {
+            Some(format!("http://{}", raw))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn current_target_triple() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -456,5 +539,35 @@ fn current_target_triple() -> &'static str {
     )))]
     {
         "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_go_tsnet_status_with_null_slices() {
+        let raw = r#"{
+            "started": true,
+            "backendState": "NeedsLogin",
+            "authUrl": "https://login.tailscale.com/a/abc123",
+            "selfIp": "",
+            "hostName": "tailstream-macos",
+            "dnsName": "",
+            "online": false,
+            "peers": [],
+            "tunnelTarget": "",
+            "tunnelReady": false,
+            "tunnelErrors": null,
+            "hostBridgeEnabled": false,
+            "hostBridgeErrors": null
+        }"#;
+        let parsed: BuiltinTsnetStatus = serde_json::from_str(raw).unwrap();
+        assert!(parsed.started);
+        assert_eq!(parsed.backend_state, "NeedsLogin");
+        assert_eq!(parsed.auth_url, "https://login.tailscale.com/a/abc123");
+        assert!(parsed.tunnel_errors.is_empty());
+        assert!(parsed.host_bridge_errors.is_empty());
     }
 }
