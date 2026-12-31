@@ -412,7 +412,7 @@ async fn inspect_apollo() -> SoftwareStatus {
                 &[
                     "-NoProfile",
                     "-Command",
-                    "Get-Process apollo,sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*Apollo*' } | Select-Object -First 1 -ExpandProperty Id",
+                    r#"$svc = Get-CimInstance Win32_Service -Filter "Name='ApolloService'" -ErrorAction SilentlyContinue; if ($svc -and $svc.State -eq 'Running' -and $svc.ProcessId -gt 0) { $svc.ProcessId } else { Get-Process apollo,sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\\Apollo\\*' } | Select-Object -First 1 -ExpandProperty Id }"#,
                 ],
                 5,
             )
@@ -437,15 +437,25 @@ async fn inspect_sunshine() -> SoftwareStatus {
     if let Some(bin) = find_sunshine_bin() {
         st.installed = true;
         st.path = Some(bin.clone());
+        // The official macOS app rotates its active host log even on --version.
+        // Read the bundle version instead when available.
+        #[cfg(target_os = "macos")]
+        if bin.contains("/Sunshine.app/Contents/MacOS/") {
+            if let Ok(ver) = run_cmd("/usr/libexec/PlistBuddy", &["-c", "Print :CFBundleShortVersionString", "/Applications/Sunshine.app/Contents/Info.plist"], 3).await {
+                if ver.success() { st.version = Some(ver.stdout.trim().to_string()); }
+            }
+        }
+        if st.version.is_none() {
         if let Ok(ver) = run_cmd(&bin, &["--version"], 5).await {
             let line = ver.combined().lines().next().unwrap_or("").trim().to_string();
             if !line.is_empty() {
                 st.version = Some(line);
             }
         }
+        }
         #[cfg(target_os = "macos")]
         {
-            if let Ok(pg) = run_cmd("pgrep", &["-x", "sunshine"], 4).await {
+            if let Ok(pg) = run_cmd("pgrep", &["-ix", "sunshine"], 4).await {
                 if pg.success() {
                     st.running = true;
                     st.pid = pg.stdout.lines().next().and_then(|s| s.trim().parse().ok());
@@ -459,7 +469,7 @@ async fn inspect_sunshine() -> SoftwareStatus {
                 &[
                     "-NoProfile",
                     "-Command",
-                    "Get-Process sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*Sunshine*' } | Select-Object -First 1 -ExpandProperty Id",
+                    r#"$svc = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @('SunshineService','sunshinesvc','sunshine') -and $_.State -eq 'Running' -and $_.PathName -notlike '*\\Apollo\\*' -and $_.ProcessId -gt 0 } | Select-Object -First 1; if ($svc) { $svc.ProcessId } else { Get-Process sunshine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\\Sunshine\\*' -and $_.Path -notlike '*\\Apollo\\*' } | Select-Object -First 1 -ExpandProperty Id }"#,
                 ],
                 5,
             )
@@ -473,6 +483,17 @@ async fn inspect_sunshine() -> SoftwareStatus {
         }
     }
     st
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_powercfg_ac_sleep_index(output: &str) -> Option<u32> {
+    let values: Vec<u32> = output.lines().filter_map(|line| {
+        let word = line.split_whitespace().last()?;
+        let hex = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X"))?;
+        (hex.len() == 8).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+    }).collect();
+    // Min/max/increment and current AC/DC values. Reject truncated or unrelated output.
+    if values.len() >= 5 { values.get(values.len() - 2).copied() } else { None }
 }
 
 #[cfg(target_os = "windows")]
@@ -550,19 +571,12 @@ async fn inspect_windows_host_health() -> Option<WindowsHostHealth> {
     )
     .await
     {
-        let ac_line = pwr
-            .stdout
-            .lines()
-            .find(|l| l.contains("AC") && l.contains("0x"))
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        wh.ac_sleep_disabled = ac_line.ends_with("0x00000000");
-        wh.power_detail = if ac_line.is_empty() {
-            None
-        } else {
-            Some(ac_line)
-        };
+        if pwr.success() {
+            if let Some(seconds) = parse_powercfg_ac_sleep_index(&pwr.stdout) {
+                wh.ac_sleep_disabled = seconds == 0;
+                wh.power_detail = Some(format!("AC standby timeout: {} s", seconds));
+            }
+        }
     }
 
     Some(wh)
@@ -789,7 +803,7 @@ pub fn build_diagnostics(
                     });
                 }
 
-                if !wh.ac_sleep_disabled {
+                if wh.power_detail.is_some() && !wh.ac_sleep_disabled {
                     items.push(DiagnosticItem {
                         id: "win_ac_sleep_enabled".into(),
                         severity: Severity::Warn,
@@ -874,6 +888,14 @@ pub async fn collect_snapshot() -> SystemSnapshot {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_powercfg_indices_independent_of_language() {
+        let zh = "最小可能的设置: 0x00000000\n最大可能的设置: 0xffffffff\n可能的设置增量: 0x00000001\n当前交流电源设置索引: 0x00000000\n当前直流电源设置索引: 0x00000258";
+        let en = "Minimum Possible Setting: 0x00000000\nMaximum Possible Setting: 0xffffffff\nPossible Settings increment: 0x00000001\nCurrent AC Power Setting Index: 0x0000012c\nCurrent DC Power Setting Index: 0x00000000";
+        assert_eq!(parse_powercfg_ac_sleep_index(zh), Some(0));
+        assert_eq!(parse_powercfg_ac_sleep_index(en), Some(300));
+        assert_eq!(parse_powercfg_ac_sleep_index("0x00000000"), None);
+    }
     #[test]
     fn extracts_ipv4_interfaces_without_netmask_or_gateway() {
         assert_eq!(local_ipv4_addresses("en0: flags

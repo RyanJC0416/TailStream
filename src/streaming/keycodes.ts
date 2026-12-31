@@ -127,6 +127,21 @@ export function domCodeToVk(code: string, swapCmdToCtrl: boolean): number | null
   return CODE_TO_VK[code] ?? null;
 }
 
+// Some Windows WebView2 / IME events omit KeyboardEvent.code. Keep physical
+// code preferred for non-US layouts, and use only unambiguous key fallbacks.
+export function keyboardEventCode(e: Pick<KeyboardEvent, "code" | "key" | "location">): string {
+  if (Object.prototype.hasOwnProperty.call(CODE_TO_VK, e.code)) return e.code;
+  const key = e.key;
+  if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`;
+  if (/^[0-9]$/.test(key)) return e.location === 3 ? `Numpad${key}` : `Digit${key}`;
+  if (key === " ") return "Space";
+  if (key === "Shift" || key === "Control" || key === "Alt" || key === "Meta") {
+    return `${key}${e.location === 2 ? "Right" : "Left"}`;
+  }
+  if (key === "Enter" && e.location === 3) return "NumpadEnter";
+  return Object.prototype.hasOwnProperty.call(CODE_TO_VK, key) ? key : "";
+}
+
 export function eventModifiersMask(e: KeyboardEvent, swapCmdToCtrl: boolean): number {
   let mask = 0;
   if (e.shiftKey) mask |= MOD_SHIFT;

@@ -1,0 +1,30 @@
+[package]
+name = "moonlight-common-proto"
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+moonlight-common-internal = { git = "https://github.com/MrCreativ3001/moonlight-common-rust" }
+moonlight-common-types = { git = "https://github.com/MrCreativ3001/moonlight-common-rust" }
+moonlight-common-crypto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust" }
+thiserror = "2.0.18"
+tracing = "0.1.44"
+bitflags = "2.9.1"
+uuid = { version = "1.23.4", features = ["v4", "js"] }
+bytes = "1.12.0"
+smallvec = "1.15.1"
+hex = "0.4.3"
+pem = "4.0.0"
+http = { version = "1.6.0", default-features = false, features = ["std"] }
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+sans-io-time = "0.2.0"
+fec-rs = { version = "0.1.0", features = ["parallel"] }
+rusty_enet = "0.4.0"
+
+[dev-dependencies]
+moonlight-common-rustcrypto = { git = "https://github.com/MrCreativ3001/moonlight-common-rust" }
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+
+[lints.clippy]
+too_many_arguments = "allow"

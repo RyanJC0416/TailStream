@@ -219,6 +219,37 @@ pub async fn restart_host_service(engine: HostEngine) -> Result<ActionResult, St
     #[cfg(target_os = "macos")]
     {
         let _ = engine;
+        // Bundle-installed Sunshine must be launched through LaunchServices so
+        // macOS grants its GUI capture session the expected TCC identity.
+        let bundle = "/Applications/Sunshine.app";
+        let executable = "/Applications/Sunshine.app/Contents/MacOS/Sunshine";
+        if std::path::Path::new(executable).is_file() {
+            let pattern = r"^/Applications/Sunshine[.]app/Contents/MacOS/Sunshine($| )";
+            let stop = run_cmd("/usr/bin/pkill", &["-TERM", "-f", pattern], 5).await?;
+            if stop.code != 0 && stop.code != 1 {
+                return Err(format!("Failed stopping Sunshine bundle: {}", stop.combined()));
+            }
+            for _ in 0..20 {
+                let running = run_cmd("/usr/bin/pgrep", &["-f", pattern], 3).await?;
+                if running.code == 1 {
+                    let out = run_cmd("/usr/bin/open", &["-a", bundle], 10).await?;
+                    return Ok(ActionResult {
+                        ok: out.success(),
+                        message: if out.success() {
+                            "Requested restart of macOS Sunshine application".to_string()
+                        } else {
+                            format!("Failed launching Sunshine application: {}", out.combined())
+                        },
+                        output: Some(out.combined()),
+                    });
+                }
+                if !running.success() {
+                    return Err(format!("Failed checking Sunshine process: {}", running.combined()));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            return Err("Sunshine did not exit after restart request".into());
+        }
         let brew = find_brew_bin().ok_or("Homebrew not found on macOS")?;
         let out = run_cmd(&brew, &["services", "restart", "sunshine"], 20).await?;
         Ok(ActionResult {

@@ -54,20 +54,10 @@ async fn probe_host_ports(
     target: String,
 ) -> Result<PortProbeResult, String> {
     let _operation = engine.try_host_operation()?;
-    // If built-in tsnet is active for a 100.x target, open tunnel first and probe via loopback
-    if utils::is_tailnet_ipv4(&target) {
-        let st = tsnet.status(&app).await;
-        if st.backend_state == "Running" {
-            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
-                if t.ok {
-                    let mut res = network::probe_streaming_ports(&t.local_ip).await?;
-                    res.target = target;
-                    return Ok(res);
-                }
-            }
-        }
-    }
-    network::probe_streaming_ports(&target).await
+    let (connect, _, offset) = stream_engine::resolve_connect_address(&app, &tsnet, &target, true).await?;
+    let mut res = network::probe_streaming_ports_offset(&connect, offset).await?;
+    res.target = target;
+    Ok(res)
 }
 
 // --- Built-in tsnet Mesh Commands (Zero External Tailscale Required) ---
@@ -366,6 +356,8 @@ async fn builtin_open_stream_window(
         existing.show().map_err(|e| e.to_string())?;
         let _ = existing.unminimize();
         let _ = existing.set_focus();
+        #[cfg(target_os = "windows")]
+        if let Some(view) = app.get_webview_window("stream") { let _ = view.as_ref().set_focus(); }
         telemetry::record("stream_window_reused", serde_json::json!({}));
         return Ok(());
     }
@@ -379,6 +371,8 @@ async fn builtin_open_stream_window(
         .initialization_script("window.__TAILSTREAM_VIEW__ = 'stream';")
         .build()
         .map_err(|e| format!("Failed opening remote stream window: {}", e))?;
+    #[cfg(target_os = "windows")]
+    if let Some(view) = app.get_webview_window("stream") { let _ = view.as_ref().set_focus(); }
     telemetry::record("stream_window_created", serde_json::json!({}));
 
     Ok(())
@@ -397,6 +391,8 @@ fn builtin_focus_stream_window(app: AppHandle) -> Result<bool, String> {
         let _ = stream_win.show();
         let _ = stream_win.unminimize();
         let _ = stream_win.set_focus();
+        #[cfg(target_os = "windows")]
+        if let Some(view) = app.get_webview_window("stream") { let _ = view.as_ref().set_focus(); }
         Ok(true)
     } else {
         Ok(false)
@@ -545,17 +541,8 @@ async fn inspect_host_console(
     password: String,
 ) -> Result<HostConsoleSnapshot, String> {
     let _operation = engine.try_host_operation()?;
-    let mut connect = target.clone();
-    if utils::is_tailnet_ipv4(&target) {
-        let st = tsnet.status(&app).await;
-        if st.backend_state == "Running" {
-            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
-                if t.ok {
-                    connect = t.local_ip;
-                }
-            }
-        }
-    }
+    let (connect, _, offset) = stream_engine::resolve_connect_address(&app, &tsnet, &target, true).await?;
+    let port = stream_engine::mapped_api_port(port, offset)?;
     let mut res = host_api::inspect_host_console(connect, port, username, password).await?;
     res.target = target;
     Ok(res)
@@ -594,17 +581,8 @@ async fn submit_host_pin(
     client_name: String,
 ) -> Result<ActionResult, String> {
     let _operation = engine.try_host_operation()?;
-    let mut connect = target.clone();
-    if utils::is_tailnet_ipv4(&target) {
-        let st = tsnet.status(&app).await;
-        if st.backend_state == "Running" {
-            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
-                if t.ok {
-                    connect = t.local_ip;
-                }
-            }
-        }
-    }
+    let (connect, _, offset) = stream_engine::resolve_connect_address(&app, &tsnet, &target, true).await?;
+    let port = stream_engine::mapped_api_port(port, offset)?;
     host_api::submit_host_pin(connect, port, username, password, pin, client_name).await
 }
 
@@ -631,17 +609,8 @@ async fn unpair_host_client(
     uuid: String,
 ) -> Result<ActionResult, String> {
     let _operation = engine.try_host_operation()?;
-    let mut connect = target.clone();
-    if utils::is_tailnet_ipv4(&target) {
-        let st = tsnet.status(&app).await;
-        if st.backend_state == "Running" {
-            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
-                if t.ok {
-                    connect = t.local_ip;
-                }
-            }
-        }
-    }
+    let (connect, _, offset) = stream_engine::resolve_connect_address(&app, &tsnet, &target, true).await?;
+    let port = stream_engine::mapped_api_port(port, offset)?;
     host_api::unpair_host_client(connect, port, username, password, uuid).await
 }
 
@@ -667,17 +636,8 @@ async fn restart_host_via_api(
     password: String,
 ) -> Result<ActionResult, String> {
     let _operation = engine.try_host_operation()?;
-    let mut connect = target.clone();
-    if utils::is_tailnet_ipv4(&target) {
-        let st = tsnet.status(&app).await;
-        if st.backend_state == "Running" {
-            if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
-                if t.ok {
-                    connect = t.local_ip;
-                }
-            }
-        }
-    }
+    let (connect, _, offset) = stream_engine::resolve_connect_address(&app, &tsnet, &target, true).await?;
+    let port = stream_engine::mapped_api_port(port, offset)?;
     host_api::restart_host_via_api(connect, port, username, password).await
 }
 

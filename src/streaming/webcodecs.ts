@@ -5,6 +5,9 @@ export interface StreamStats {
   fps: number;
   kbps: number;
   hostLatencyMs: number;
+  networkRttMs?: number;
+  networkJitterMs?: number;
+  videoRecoveryRequests?: number;
   codec: string;
   uptimeSec: number;
   decodedFrames: number;

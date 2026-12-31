@@ -10,6 +10,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "./api";
+import { version as appVersion } from "../package.json";
 import { DevicesHomeTab } from "./components/DevicesHomeTab";
 import { DoctorTab } from "./components/DoctorTab";
 import { HostModeTab } from "./components/HostModeTab";
@@ -333,7 +334,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">TailStream</div>
-            <div className="brand-sub">v2.0 · All-in-One</div>
+            <div className="brand-sub">v{appVersion} · All-in-One</div>
           </div>
         </div>
 

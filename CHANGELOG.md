@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.1
+
+- Host Mode now automatically includes Ferry-compatible macOS Screen Sharing and Windows RDP over the private embedded Tailnet, without a separate switch. Existing system authentication is preserved.
+- Restored macOS high-performance Screen Sharing audio, video and virtual displays through isolated, bidirectional UDP forwarding.
+- Separate per-session Moonlight port groups allow a computer to be both a host and a client without collisions. Improved Apollo/Sunshine pairing compatibility and host lifecycle.
+- Select a conservative streaming profile based on actual Tailscale path latency and jitter; keep LAN high-refresh settings, avoid disruptive automatic window renegotiation over WAN, and show control-channel RTT rather than host encode time.
+- Fix false keyframe recovery on intentionally slow/static host capture, bound recovery timing, and retry once when the initial connection produces no frames. Improve keyboard focus and keycode fallback on Windows.
+- Real-machine smoke testing covered Mac and Windows streaming, 5G hotspot Mac-to-Windows streaming, and iPhone Ferry connections to both hosts. WAN performance remains dependent on network latency and jitter.
+- Release installers: macOS Apple Silicon DMG, Windows x64 NSIS EXE and MSI.
+
 ## 2.1.0
 
 - Improved remote connection lifecycle, route cleanup, stream switching, and cancellation handling.

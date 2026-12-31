@@ -155,7 +155,7 @@ async fn probe_single_port(target: String, port: u16, label: &'static str) -> Po
     }
 }
 
-pub async fn probe_streaming_ports(target: &str) -> Result<PortProbeResult, String> {
+pub async fn probe_streaming_ports_offset(target: &str, offset: u16) -> Result<PortProbeResult, String> {
     let target = validate_host_target(target)?;
     let specs: [(u16, &'static str); 4] = [
         (47984, "HTTPS Control"),
@@ -164,11 +164,14 @@ pub async fn probe_streaming_ports(target: &str) -> Result<PortProbeResult, Stri
         (48010, "RTSP Handshake"),
     ];
 
+    if specs.iter().any(|(port, _)| port.checked_add(offset).is_none()) { return Err("Tunnel port overflow".into()); }
     let mut handles = Vec::with_capacity(specs.len());
     for (port, label) in specs {
         let t = target.clone();
         handles.push(tokio::spawn(async move {
-            probe_single_port(t, port, label).await
+            let mut status = probe_single_port(t, port + offset, label).await;
+            status.port = port;
+            status
         }));
     }
 

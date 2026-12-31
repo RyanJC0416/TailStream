@@ -63,7 +63,6 @@ export function HostModeTab({
   const hostInstalled = Boolean(snapshot?.apollo.installed || snapshot?.sunshine.installed);
   const hostRunning = Boolean(snapshot?.apollo.running || snapshot?.sunshine.running);
   const bridgeOn = Boolean(tsnet?.hostBridgeEnabled);
-
   const toggleHostBridge = async () => {
     setBusy("bridge");
     try {
@@ -231,10 +230,19 @@ export function HostModeTab({
                 ? `已通过内置 tsnet 暴露本机串流通道（${tsnet?.selfIp}），远程设备无需本机安装外部 Tailscale 即可直连。`
                 : `Host bridge active on built-in Tailscale (${tsnet?.selfIp}) — no external Tailscale needed.`
               : lang === "zh"
-                ? "打开开关后，自动将本机串流引擎桥接到内置 Tailscale 节点（零外部 Tailscale、免配置路由）。"
+                ? "打开开关后，自动将本机串流引擎及已有的系统远程服务（Ferry 手机兼容）桥接到内置 Tailscale 节点（零外部 Tailscale、免配置路由）。"
                 : "Flip on to bridge local Apollo/Sunshine directly onto your built-in Tailscale node."}
           </div>
           <div className="btn-row" style={{ marginTop: 4 }}>
+            {bridgeOn && (
+              <span className={`badge ${tsnet?.ferryBridgeEnabled ? "ok" : "warn"}`}
+                title={tsnet?.ferryBridgeError || (isWin ? "RDP / 3389" : "Screen Sharing / 5900")}>
+                {tsnet?.ferryBridgeEnabled
+                  ? (lang === "zh" ? "Ferry 手机兼容" : "Ferry mobile ready")
+                  : (lang === "zh" ? "Ferry：系统远程服务未就绪" : "Ferry: OS remote service unavailable")}
+              </span>
+            )}
+
             <span className={`badge ${hostRunning ? "ok" : hostInstalled ? "warn" : "error"}`}>
               {snapshot?.apollo.installed
                 ? "Apollo"
@@ -277,7 +285,7 @@ export function HostModeTab({
                   {snapshot.windowsHost.firewallOk ? "Firewall OK" : "Firewall Pending"}
                 </span>
                 <span className={`badge ${snapshot.windowsHost.acSleepDisabled ? "ok" : "warn"}`}>
-                  {snapshot.windowsHost.acSleepDisabled ? "No AC Sleep OK" : "AC Sleep On"}
+                  {!snapshot.windowsHost.powerDetail ? (lang === "zh" ? "AC 休眠状态未知" : "AC Sleep Unknown") : snapshot.windowsHost.acSleepDisabled ? "No AC Sleep OK" : "AC Sleep On"}
                 </span>
               </>
             )}

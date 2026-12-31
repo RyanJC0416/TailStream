@@ -1,5 +1,5 @@
 use crate::host_api::{grant_apollo_client_permissions, submit_host_pin};
-use crate::models::ActionResult;
+use crate::models::{ActionResult, PingResult};
 use crate::telemetry;
 use crate::tsnet_manager::TsnetManager;
 use crate::utils::{is_tailnet_ipv4, validate_host_target};
@@ -100,6 +100,10 @@ pub struct BuiltinStreamSession {
     pub audio_sample_rate: u32,
     pub audio_channels: u32,
     pub routed_via_tsnet: bool,
+    #[serde(default)]
+    pub network_limited: bool,
+    #[serde(default)]
+    pub effective_bitrate_kbps: u32,
     #[serde(default)]
     pub connect_timings: ConnectTimings,
     #[serde(default)]
@@ -923,6 +927,7 @@ struct ActiveStreamHandle {
     stop_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     connect_addr: String,
+    port_offset: u16,
     unique_id: String,
     client_cert: Certificate,
     client_key: PrivateKey,
@@ -1229,12 +1234,13 @@ impl StreamEngine {
                 // Brief settle so Apollo's capture/RTSP worker exits cleanly before /cancel runs
                 // display_device::revert_configuration() on Apollo's single-threaded :47984 server.
                 tokio::time::sleep(Duration::from_millis(180)).await;
-                let cancel_res = MoonlightClient::new(
+                let cancel_res = MoonlightClient::new_with_port_offset(
                     handle.connect_addr,
                     DEFAULT_HTTP_PORT,
                     Some(handle.unique_id),
                     #[allow(deprecated)]
                     &rustcrypto::CRYPTO_PROVIDER,
+                    handle.port_offset,
                 );
                 if let Ok(mut cancel_client) = cancel_res {
                     if cancel_client
@@ -1353,29 +1359,30 @@ fn save_identity(
 }
 
 /// Decides whether to route through the built-in `tsnet` loopback tunnel or connect directly.
-async fn resolve_connect_address(
+pub(crate) async fn resolve_connect_address(
     app: &AppHandle,
     tsnet: &TsnetManager,
     target_ip: &str,
     prefer_tsnet: bool,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, u16), String> {
     let target = validate_host_target(target_ip)?;
-    let is_tailnet_ip = is_tailnet_ipv4(&target);
-    if prefer_tsnet && is_tailnet_ip {
+    if prefer_tsnet && is_tailnet_ipv4(&target) {
         let st = tsnet.status(app).await;
-        if st.backend_state == "Running" {
-            match tsnet.open_tunnel(app, &target).await {
-                Ok(tunnel) if tunnel.ok => return Ok((tunnel.local_ip, true)),
-                Ok(_) => {}
-                Err(e) if e.contains("local_port_busy") => {
-                    // Dual-mode safeguard: local Sunshine/Apollo occupies 47989 on this machine;
-                    // fall back cleanly to direct target IP instead of looping back into localhost!
-                }
-                Err(e) => return Err(e),
-            }
+        if st.backend_state != "Running" {
+            return Err("Built-in Tailscale is not online; connect it or explicitly choose direct mode".into());
         }
+        let tunnel = tsnet.open_tunnel(app, &target).await?;
+        if tunnel.ok {
+            return Ok((tunnel.local_ip, true, tunnel.port_offset));
+        }
+        return Err("Built-in tunnel did not open".into());
     }
-    Ok((target, false))
+    Ok((target, false, 0))
+}
+
+pub(crate) fn mapped_api_port(port: u16, offset: u16) -> Result<u16, String> {
+    let port = if port == 0 { 47990 } else { port };
+    port.checked_add(offset).ok_or_else(|| "Tunnel API port overflow".into())
 }
 
 fn generate_pin_digits() -> ([u8; 4], String) {
@@ -1407,15 +1414,16 @@ pub async fn pair_host_builtin(
     auto_api_creds: Option<(u16, String, String, String)>,
 ) -> Result<BuiltinPairResult, String> {
     let target = validate_host_target(&target_ip)?;
-    let (connect_addr, via_tsnet) = resolve_connect_address(&app, tsnet, &target, use_tsnet).await?;
+    let (connect_addr, via_tsnet, port_offset) = resolve_connect_address(&app, tsnet, &target, use_tsnet).await?;
 
     let unique_id = generate_unique_id();
-    let mut client = MoonlightClient::new(
+    let mut client = MoonlightClient::new_with_port_offset(
         connect_addr.clone(),
         DEFAULT_HTTP_PORT,
         Some(unique_id.clone()),
         #[allow(deprecated)]
         &rustcrypto::CRYPTO_PROVIDER,
+        port_offset,
     )
     .map_err(|e| format!("Failed creating Moonlight client: {:?}", e))?;
 
@@ -1444,6 +1452,14 @@ pub async fn pair_host_builtin(
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "TailStream".to_string());
 
+    // Each automatic attempt has a unique visible name. This avoids selecting
+    // a stale or unrelated request when the host exposes pending pairing IDs.
+    let device_name = if auto_api_creds.is_some() {
+        let mut base: String = device_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(40).collect();
+        if base.trim().is_empty() { base = "TailStream".to_string(); }
+        format!("{}-TS-{}", base, unique_id)
+    } else { device_name };
+    let auto_api_creds = auto_api_creds.map(|(port, u, p, _)| mapped_api_port(port, port_offset).map(|port| (port, u, p, device_name.clone()))).transpose()?;
     let post_pair_grant = auto_api_creds
         .as_ref()
         .map(|(api_port, user, pass, _)| (*api_port, user.clone(), pass.clone()));
@@ -1472,15 +1488,29 @@ pub async fn pair_host_builtin(
         })
     });
 
-    let pair_res = tokio::time::timeout(
-        Duration::from_secs(60),
-        client.pair(cert.clone(), key.clone(), device_name.clone(), pair_pin),
-    )
-    .await;
-
-    if let Some(handle) = api_task {
-        let _ = handle.await;
-    }
+    let pair_res = {
+        let handshake = tokio::time::timeout(Duration::from_secs(60),
+            client.pair(cert.clone(), key.clone(), device_name.clone(), pair_pin));
+        tokio::pin!(handshake);
+        if let Some(mut api_task) = api_task {
+            tokio::select! {
+                result = &mut handshake => { api_task.abort(); result },
+                result = &mut api_task => {
+                    match result {
+                        Ok(Ok(_)) => handshake.await,
+                        Ok(Err(error)) => {
+                            telemetry::record("pair_failed", json!({"stage":"host_pin_api"}));
+                            return Err(format!("Host PIN confirmation failed: {}", error));
+                        }
+                        Err(_) => {
+                            telemetry::record("pair_failed", json!({"stage":"host_pin_task"}));
+                            return Err("Host PIN confirmation task failed".to_string());
+                        }
+                    }
+                }
+            }
+        } else { handshake.await }
+    };
 
     match pair_res {
         Ok(Ok(())) => {
@@ -1535,13 +1565,14 @@ pub async fn list_apps_builtin(
     let (unique_id, cert, key, server_cert) = load_identity(app, &target)
         .ok_or_else(|| "This host is not paired with TailStream yet".to_string())?;
 
-    let (connect_addr, _) = resolve_connect_address(app, tsnet, &target, use_tsnet).await?;
-    let mut client = MoonlightClient::new(
+    let (connect_addr, _, port_offset) = resolve_connect_address(app, tsnet, &target, use_tsnet).await?;
+    let mut client = MoonlightClient::new_with_port_offset(
         connect_addr,
         DEFAULT_HTTP_PORT,
         Some(unique_id),
         #[allow(deprecated)]
         &rustcrypto::CRYPTO_PROVIDER,
+        port_offset,
     )
     .map_err(|e| format!("Failed creating Moonlight client: {:?}", e))?;
     client
@@ -1593,8 +1624,8 @@ pub async fn grant_apollo_permissions_builtin(
     password: String,
 ) -> Result<ActionResult, String> {
     let target = validate_host_target(target_ip)?;
-    let (connect_addr, _) = resolve_connect_address(app, tsnet, &target, use_tsnet).await?;
-    grant_apollo_client_permissions(connect_addr, api_port, username, password, None).await
+    let (connect_addr, _, port_offset) = resolve_connect_address(app, tsnet, &target, use_tsnet).await?;
+    grant_apollo_client_permissions(connect_addr, mapped_api_port(api_port, port_offset)?, username, password, None).await
 }
 
 pub async fn resize_builtin_stream(
@@ -1637,6 +1668,39 @@ pub async fn start_builtin_stream(
     start_builtin_stream_inner(app, tsnet, engine, req, true).await
 }
 
+// Tailscale direct does not imply LAN. Classify the actual path and use a
+// conservative WAN startup profile instead of sending LAN-class bursts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PathProfile {
+    label: &'static str,
+    max_fps: u32,
+    max_bitrate_kbps: u32,
+    local: bool,
+}
+
+fn path_profile(ping: Option<&PingResult>) -> PathProfile {
+    let unknown = PathProfile { label: "wan_unknown", max_fps: 60, max_bitrate_kbps: 8000, local: false };
+    let Some(result) = ping else { return unknown; };
+    let samples: Vec<f64> = result.hops.iter().filter_map(|h| h.latency_ms.filter(|x| x.is_finite() && *x >= 0.0)).collect();
+    if samples.is_empty() { return unknown; }
+    let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = samples.iter().copied().fold(0.0, f64::max);
+    let all_direct = result.hops.len() >= 3 && samples.len() == result.hops.len() && result.hops.iter().all(|h| h.mode == "direct");
+    if all_direct && max <= 8.0 {
+        return PathProfile { label: "lan", max_fps: 144, max_bitrate_kbps: 150000, local: true };
+    }
+    if !all_direct {
+        return PathProfile { label: "wan_relay_or_loss", max_fps: 60, max_bitrate_kbps: 5000, local: false };
+    }
+    if max > 150.0 || max - min > 45.0 {
+        return PathProfile { label: "wan_unstable", max_fps: 60, max_bitrate_kbps: 6000, local: false };
+    }
+    if max <= 35.0 && max - min <= 15.0 {
+        return PathProfile { label: "wan_fast", max_fps: 90, max_bitrate_kbps: 18000, local: false };
+    }
+    PathProfile { label: "wan_direct", max_fps: 60, max_bitrate_kbps: 10000, local: false }
+}
+
 async fn start_builtin_stream_inner(
     app: AppHandle,
     tsnet: &TsnetManager,
@@ -1671,16 +1735,17 @@ async fn start_builtin_stream_inner(
     connect_timings.previous_cleanup_ms = stage.elapsed().as_millis() as u64;
 
     let stage = Instant::now();
-    let (connect_addr, via_tsnet) =
+    let (connect_addr, via_tsnet, port_offset) =
         resolve_connect_address(&app, tsnet, &target, req.use_tsnet).await?;
     connect_timings.route_ms = stage.elapsed().as_millis() as u64;
 
-    let mut client = MoonlightClient::new(
+    let mut client = MoonlightClient::new_with_port_offset(
         connect_addr.clone(),
         DEFAULT_HTTP_PORT,
         Some(unique_id.clone()),
         #[allow(deprecated)]
         &rustcrypto::CRYPTO_PROVIDER,
+        port_offset,
     )
     .map_err(|e| format!("Failed creating Moonlight client: {:?}", e))?;
     client
@@ -1694,10 +1759,21 @@ async fn start_builtin_stream_inner(
         VideoFormats::H264
     };
 
+    let probe = if via_tsnet {
+        tokio::time::timeout(Duration::from_millis(2200), tsnet.ping(&app, &target, 3))
+            .await.ok().and_then(Result::ok)
+    } else { None };
+    let profile = if via_tsnet { path_profile(probe.as_ref()) }
+        else { PathProfile { label: "native", max_fps: 144, max_bitrate_kbps: 150000, local: true } };
     let width = req.width.clamp(640, 3840);
     let height = req.height.clamp(480, 2160);
-    let fps = req.fps.clamp(30, 144);
-    let bitrate = req.bitrate_kbps.clamp(2000, 150_000);
+    let fps = req.fps.clamp(30, 144).min(profile.max_fps);
+    let bitrate = req.bitrate_kbps.clamp(2000, 150_000).min(profile.max_bitrate_kbps);
+    let network_limited = via_tsnet && !profile.local;
+    telemetry::record("network_profile", json!({
+        "profile": profile.label, "fps": fps, "bitrate_kbps": bitrate,
+        "probe_ms": probe.as_ref().map(|p| p.hops.iter().map(|h| h.latency_ms).collect::<Vec<_>>())
+    }));
 
     // Built-in tsnet already encrypts traffic end-to-end with WireGuard ChaCha20-Poly1305.
     // Avoid double-encrypting 35-65 Mbps video unless the host explicitly enforces mandatory encryption.
@@ -1714,10 +1790,8 @@ async fn start_builtin_stream_inner(
             EncryptionFlags::all()
         },
         streaming_remotely: if via_tsnet {
-            StreamingConfig::Local
-        } else {
-            StreamingConfig::Auto
-        },
+            if profile.local { StreamingConfig::Local } else { StreamingConfig::Remote }
+        } else { StreamingConfig::Auto },
         sops: true,
         hdr: false,
         supported_video_formats: formats,
@@ -1811,6 +1885,7 @@ async fn start_builtin_stream_inner(
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
             connect_addr,
+            port_offset,
             unique_id,
             client_cert: cert,
             client_key: key,
@@ -1875,6 +1950,8 @@ async fn start_builtin_stream_inner(
         let mut last_idr_request: Option<Instant> = None;
         let mut dropped_video_frames: u64 = 0;
         let mut dropped_audio_packets: u64 = 0;
+        let mut video_recovery_requests: u64 = 0;
+        let mut keyboard_packets: u64 = 0;
         let mut last_metrics_log = Instant::now();
         let is_h264_stream = codec_for_stats == "H264";
         let mut frame_count_sec: u32 = 0;
@@ -1892,6 +1969,7 @@ async fn start_builtin_stream_inner(
                     break;
                 }
                 Some((is_down, vk, mods)) = tap_key_rx.recv() => {
+                    keyboard_packets += 1;
                     let _ = stream.send_input(ClientInputEvent::Keyboard {
                         action: if is_down { KeyAction::Down } else { KeyAction::Up },
                         flags: KeyFlags::empty(),
@@ -1950,10 +2028,16 @@ async fn start_builtin_stream_inner(
                 }
                 _ = stats_tick.tick() => {
                     let kbps = (bytes_sec * 8) / 1000;
+                    let (rtt_ms, jitter_ms) = stream.estimated_rtt().ok()
+                        .map(|r| (Some(r.rtt.as_secs_f64() * 1000.0), Some(r.rtt_variance.as_secs_f64() * 1000.0)))
+                        .unwrap_or((None, None));
                     let stats = json!({
                         "fps": frame_count_sec,
                         "kbps": kbps,
                         "hostLatencyMs": (last_host_latency_ms * 10.0).round() / 10.0,
+                        "networkRttMs": rtt_ms,
+                        "networkJitterMs": jitter_ms,
+                        "videoRecoveryRequests": video_recovery_requests,
                         "codec": codec_for_stats,
                         "droppedVideoFrames": dropped_video_frames,
                         "uptimeSec": start_instant.elapsed().as_secs(),
@@ -1974,6 +2058,9 @@ async fn start_builtin_stream_inner(
                             "received_fps": frame_count_sec,
                             "kbps": kbps,
                             "host_processing_ms": last_host_latency_ms,
+                            "network_rtt_ms": rtt_ms,
+                            "network_jitter_ms": jitter_ms,
+                            "video_recovery_requests": video_recovery_requests,
                             "dropped_video_frames": dropped_video_frames,
                             "dropped_audio_packets": dropped_audio_packets,
                             "media_queue_depth": ws_tx.max_capacity() - ws_tx.capacity()
@@ -1986,6 +2073,9 @@ async fn start_builtin_stream_inner(
                 ws_msg = ws_rx.next() => {
                     match ws_msg {
                         Some(Ok(Message::Binary(data))) => {
+                            if data.len() >= 5 && data[0] == WS_IN_KEY {
+                                keyboard_packets += 1;
+                            }
                             if handle_ws_input_packet(&mut stream, &data) {
                                 graceful_disconnect_stream(&mut stream).await;
                                 break;
@@ -2077,6 +2167,7 @@ async fn start_builtin_stream_inner(
                             }
                         }
                         MoonlightStreamEvent::Video(VideoStreamEvent::SignalIdr) => {
+                            video_recovery_requests += 1;
                             let _ = stream.send_raw(ControlPacket::RequestIdr);
                         }
                         MoonlightStreamEvent::Control(ControlStreamEvent::Disconnect) => {
@@ -2087,7 +2178,7 @@ async fn start_builtin_stream_inner(
                 }
             }
         }
-        telemetry::record("stream_worker_ended", json!({"session_id":generation,"uptime_sec":start_instant.elapsed().as_secs(),"dropped_video_frames":dropped_video_frames,"dropped_audio_packets":dropped_audio_packets}));
+        telemetry::record("stream_worker_ended", json!({"session_id":generation,"uptime_sec":start_instant.elapsed().as_secs(),"dropped_video_frames":dropped_video_frames,"dropped_audio_packets":dropped_audio_packets,"keyboard_packets":keyboard_packets}));
         drop(ws_tx);
         if tokio::time::timeout(Duration::from_millis(200), &mut ws_writer).await.is_err() {
             ws_writer.abort();
@@ -2120,6 +2211,8 @@ async fn start_builtin_stream_inner(
         audio_sample_rate: audio_setup.sample_rate,
         audio_channels: audio_setup.channel_count,
         routed_via_tsnet: via_tsnet,
+        network_limited,
+        effective_bitrate_kbps: bitrate,
         connect_timings,
         session_id: generation,
     })
@@ -2395,6 +2488,28 @@ fn handle_ws_input_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ping(samples: &[(&str, Option<f64>)]) -> PingResult {
+        PingResult { target: "test".into(), ok: true, is_direct: true, summary: String::new(), avg_latency_ms: None,
+            hops: samples.iter().map(|(mode, ms)| crate::models::PingHop {
+                line: String::new(), mode: (*mode).into(), via: String::new(), latency_ms: *ms
+            }).collect(), raw_output: String::new() }
+    }
+
+    #[test]
+    fn tsnet_path_classification_keeps_lan_and_caps_wan() {
+        let lan = test_ping(&[("direct",Some(0.4)),("direct",Some(0.5)),("direct",Some(1.0))]);
+        assert!(path_profile(Some(&lan)).local);
+        let wan = test_ping(&[("direct",Some(65.2)),("direct",Some(70.7)),("direct",Some(84.6))]);
+        assert_eq!(path_profile(Some(&wan)).max_bitrate_kbps, 10000);
+        assert_eq!(path_profile(Some(&wan)).max_fps, 60);
+        let jitter = test_ping(&[("direct",Some(820.1)),("direct",Some(55.2)),("direct",Some(116.6))]);
+        assert_eq!(path_profile(Some(&jitter)).max_bitrate_kbps, 6000);
+        let relay = test_ping(&[("derp",Some(30.0)),("direct",Some(10.0)),("error",None)]);
+        assert_eq!(path_profile(Some(&relay)).max_bitrate_kbps, 5000);
+        assert!(!path_profile(None).local);
+        assert_eq!(path_profile(None).max_bitrate_kbps, 8000);
+    }
 
     #[tokio::test]
     async fn viewer_rejects_wrong_key_then_accepts_expected_route() {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::AppHandle;
 use tauri::Manager;
@@ -41,6 +42,8 @@ pub struct BuiltinTsnetStatus {
     #[serde(deserialize_with = "null_to_default")]
     pub tunnel_errors: Vec<String>,
     pub host_bridge_enabled: bool,
+    pub ferry_bridge_enabled: bool,
+    pub ferry_bridge_error: String,
     #[serde(deserialize_with = "null_to_default")]
     pub host_bridge_errors: Vec<String>,
     pub error: Option<String>,
@@ -51,6 +54,7 @@ pub struct BuiltinTsnetStatus {
 pub struct TunnelOpenResult {
     pub ok: bool,
     pub local_ip: String,
+    pub port_offset: u16,
     pub target_ip: String,
     #[serde(deserialize_with = "null_to_default")]
     pub errors: Vec<String>,
@@ -70,6 +74,7 @@ impl Drop for RunningSidecar {
 
 pub struct TsnetManager {
     inner: Mutex<Option<RunningSidecar>>,
+    closing: AtomicBool,
     http: Client,
 }
 
@@ -82,6 +87,7 @@ impl TsnetManager {
             .unwrap_or_else(|_| Client::new());
         Self {
             inner: Mutex::new(None),
+            closing: AtomicBool::new(false),
             http,
         }
     }
@@ -125,6 +131,9 @@ impl TsnetManager {
 
     async fn ensure_running(&self, app: &AppHandle) -> Result<(String, String), String> {
         let mut guard = self.inner.lock().await;
+        if self.closing.load(Ordering::Acquire) {
+            return Err("TailStream is shutting down".to_string());
+        }
         if let Some(running) = guard.as_mut() {
             if matches!(running.child.try_wait(), Ok(None)) {
                 return Ok((running.api_base.clone(), running.token.clone()));
@@ -159,7 +168,8 @@ impl TsnetManager {
             .arg(&hostname)
             .arg("--api-addr")
             .arg("127.0.0.1:0")
-            .stdin(Stdio::null())
+            .arg("--watch-parent-stdin")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -178,6 +188,9 @@ impl TsnetManager {
             }
         }
 
+        if self.closing.load(Ordering::Acquire) {
+            return Err("TailStream is shutting down".to_string());
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn built-in tsnet sidecar: {}", e))?;
@@ -439,9 +452,14 @@ impl TsnetManager {
     }
 
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
         let mut guard = self.inner.lock().await;
         if let Some(mut running) = guard.take() {
-            let _ = running.child.start_kill();
+            // Closing stdin signals the sidecar to release listeners and tsnet state.
+            drop(running.child.stdin.take());
+            if !matches!(tokio::time::timeout(Duration::from_secs(3), running.child.wait()).await, Ok(Ok(_))) {
+                let _ = running.child.kill().await;
+            }
         }
     }
 }
@@ -566,10 +584,11 @@ mod tests {
 
     #[test]
     fn deserializes_tunnel_open_result_with_null_errors() {
-        let raw = r#"{"ok":true,"localIp":"127.0.0.1","targetIp":"100.64.42.9","errors":null}"#;
+        let raw = r#"{"ok":true,"localIp":"127.0.0.1","portOffset":10000,"targetIp":"100.64.42.9","errors":null}"#;
         let parsed: TunnelOpenResult = serde_json::from_str(raw).unwrap();
         assert!(parsed.ok);
         assert_eq!(parsed.local_ip, "127.0.0.1");
+        assert_eq!(parsed.port_offset, 10000);
         assert!(parsed.errors.is_empty());
     }
 }

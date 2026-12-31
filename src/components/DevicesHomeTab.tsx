@@ -307,6 +307,7 @@ export function DevicesHomeTab({
   const [pairApiPass, setPairApiPass] = useState("");
   const [livePin, setLivePin] = useState<string | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairError, setPairError] = useState<string | null>(null);
 
   // Add Device Modal
   const [showAdd, setShowAdd] = useState(false);
@@ -445,7 +446,7 @@ export function DevicesHomeTab({
       if (pending.ip === ip) return pending.promise;
       await pending.promise.catch(() => []);
     }
-    const promise = api.builtinListApps(ip, useBuiltinTsnet && tsnetOnline, includeCovers);
+    const promise = api.builtinListApps(ip, useBuiltinTsnet, includeCovers);
     appFetchRef.current = { ip, promise };
     try {
       return await promise;
@@ -456,7 +457,7 @@ export function DevicesHomeTab({
 
   // Load one device per refresh; do not start background host requests while connecting.
   useEffect(() => {
-    const canRoute = tsnetOnline || Boolean(snapshot?.tailscale.online);
+    const canRoute = useBuiltinTsnet ? tsnetOnline : Boolean(snapshot?.tailscale.online);
     if (!canRoute || connectingRef.current || appFetchRef.current || pairingBusy || permBusy) return;
     const dev = devices.find((d) => d.paired && d.online && !autoFetchedIpsRef.current.has(d.ip));
     if (!dev) return;
@@ -548,7 +549,7 @@ export function DevicesHomeTab({
         fps: currentPreset.fps,
         bitrateKbps: currentPreset.bitrateKbps,
         codec: currentPreset.codec,
-        useTsnet: useBuiltinTsnet && tsnetOnline,
+        useTsnet: useBuiltinTsnet,
       });
       setPermBlockedIp(null);
       onEnterStream(session, dev.name, Boolean(currentPreset.adaptive));
@@ -572,7 +573,7 @@ export function DevicesHomeTab({
     try {
       const res = await api.grantApolloPermissions({
         targetIp: dev.ip,
-        useTsnet: useBuiltinTsnet && tsnetOnline,
+        useTsnet: useBuiltinTsnet,
         apiPort: 47990,
         apiUsername: permUser.trim() || "admin",
         apiPassword: permPass,
@@ -594,10 +595,11 @@ export function DevicesHomeTab({
     if (!pairTarget) return;
     setPairingBusy(true);
     setLivePin(null);
+    setPairError(null);
     try {
       const res = await api.builtinPairHost({
         targetIp: pairTarget.ip,
-        useTsnet: useBuiltinTsnet && tsnetOnline,
+        useTsnet: useBuiltinTsnet,
         apiPort: 47990,
         apiUsername: pairMode === "auto" ? pairApiUser.trim() : undefined,
         apiPassword: pairMode === "auto" ? pairApiPass : undefined,
@@ -611,6 +613,8 @@ export function DevicesHomeTab({
         onRefreshAll();
       }
     } catch (e) {
+      setPairError(String(e));
+      setLivePin(null);
       onNotify(String(e), true);
     } finally {
       setPairingBusy(false);
@@ -1057,6 +1061,7 @@ export function DevicesHomeTab({
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       onClick={() => {
+                        setPairError(null);
                         setPairTarget(dev);
                         setLivePin(null);
                       }}
@@ -1224,6 +1229,7 @@ export function DevicesHomeTab({
               </p>
             )}
 
+            {pairError && <p className="diag-item error" role="alert">{pairError}</p>}
             {livePin && (
               <div>
                 <div className="pin-display">{livePin}</div>

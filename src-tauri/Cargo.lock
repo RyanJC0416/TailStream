@@ -2207,7 +2207,6 @@ dependencies = [
 [[package]]
 name = "moonlight-common-proto"
 version = "0.1.0"
-source = "git+https://github.com/MrCreativ3001/moonlight-common-rust#fd36743f0bf056366c975a81da7d44276ad5d98a"
 dependencies = [
  "bitflags",
  "bytes",
@@ -2258,7 +2257,6 @@ dependencies = [
 [[package]]
 name = "moonlight-common-tokio"
 version = "0.1.0"
-source = "git+https://github.com/MrCreativ3001/moonlight-common-rust#fd36743f0bf056366c975a81da7d44276ad5d98a"
 dependencies = [
  "bytes",
  "moonlight-common-crypto",
@@ -3946,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "tailstream"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -56,6 +56,8 @@ export interface BuiltinTsnetStatus {
   tunnelReady: boolean;
   tunnelErrors: string[];
   hostBridgeEnabled: boolean;
+  ferryBridgeEnabled?: boolean;
+  ferryBridgeError?: string;
   hostBridgeErrors: string[];
   error: string | null;
 }
@@ -90,6 +92,8 @@ export interface BuiltinStreamSession {
   audioSampleRate: number;
   audioChannels: number;
   routedViaTsnet: boolean;
+  networkLimited?: boolean;
+  effectiveBitrateKbps?: number;
   sessionId?: number;
   connectTimings?: {
     previousCleanupMs: number;

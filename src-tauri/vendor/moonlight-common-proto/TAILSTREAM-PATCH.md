@@ -1,0 +1,2 @@
+Upstream: moonlight-common-rust commit fd36743f0bf056366c975a81da7d44276ad5d98a, crates/proto (GPL-3.0-or-later; LICENSE retained).
+TailStream change: do not reset video synchronization merely because a host intentionally sends static frames slower than 10 fps. Begin the 150ms recovery deadline on evidence of partial/newer frame packets, keep a 2s no-media watchdog, and remove the unused, unbounded per-frame timestamp map. Standalone manifest mirrors upstream workspace dependencies.

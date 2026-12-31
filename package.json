@@ -1,7 +1,7 @@
 {
   "name": "tailstream",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "All-in-one cross-platform remote desktop & game streaming app powered by built-in Tailscale (tsnet), Moonlight protocol, and Apollo/Sunshine",
   "type": "module",
   "scripts": {

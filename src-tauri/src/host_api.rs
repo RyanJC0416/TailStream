@@ -5,7 +5,7 @@ use crate::utils::{
     build_tokio_cmd, find_apollo_bin, find_moonlight_bin, find_sunshine_bin, find_tailscale_bin,
     run_cmd, validate_host_target,
 };
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response, header::{HeaderValue, COOKIE, SET_COOKIE}};
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,6 +15,8 @@ fn build_host_http_client() -> Result<Client, String> {
     // Apollo/Sunshine host management APIs run on localhost or Tailscale IPs with self-signed TLS certs.
     Client::builder()
         .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| format!("Failed to initialize HTTPS client: {}", e))
@@ -28,6 +30,53 @@ fn host_base_url(target: &str, port: u16) -> Result<String, String> {
     } else {
         Ok(format!("https://{}:{}", clean, p))
     }
+}
+
+// Apollo 0.4.6+ uses POST /api/login and a secure auth cookie; older Sunshine
+// uses Basic auth. Select the mode once per operation, never log credentials or cookies.
+static HOST_API_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+enum HostAuth {
+    Basic,
+    Cookie(HeaderValue),
+}
+impl HostAuth {
+    fn apply(&self, req: RequestBuilder, username: &str, password: &str) -> RequestBuilder {
+        match self {
+            Self::Basic => req.basic_auth(username, Some(password)),
+            Self::Cookie(value) => req.header(COOKIE, value.clone()),
+        }
+    }
+}
+fn parse_auth_cookie(raw: &str) -> Option<HeaderValue> {
+    let pair = raw.split(';').next()?.trim();
+    let value = pair.strip_prefix("auth=")?;
+    // RFC 6265 cookie-octet. Apollo deliberately includes !%&()=- in session IDs.
+    if value.is_empty() || value.len() > 256 || !value.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)) { return None; }
+    let mut header = HeaderValue::from_str(pair).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+async fn send_with_host_auth(
+    client: &Client, base: &str, username: &str, password: &str, request: RequestBuilder,
+) -> Result<(Response, HostAuth), String> {
+    let retry = request.try_clone().ok_or("Host request cannot be retried safely")?;
+    let first = request.basic_auth(username, Some(password)).send().await.map_err(|e| e.to_string())?;
+    // 401 is an authentication rejection; the application action has not executed.
+    // Never try to log in on 403 (origin restriction) or follow redirects.
+    if first.status().as_u16() != 401 { return Ok((first, HostAuth::Basic)); }
+    let login = client.post(format!("{}/api/login", base)).json(&json!({"username":username,"password":password})).send().await;
+    if let Ok(login) = login {
+        if login.status().is_success() {
+            let cookie = login.headers().get_all(SET_COOKIE).iter().filter_map(|h| h.to_str().ok()).find_map(parse_auth_cookie);
+            if let Some(cookie) = cookie {
+                let auth = HostAuth::Cookie(cookie);
+                let response = auth.apply(retry, username, password).send().await.map_err(|e| e.to_string())?;
+                return Ok((response, auth));
+            }
+        }
+    }
+    Ok((first, HostAuth::Basic))
 }
 
 pub fn parse_apps_json(val: &Value) -> Vec<HostAppItem> {
@@ -124,14 +173,12 @@ pub async fn inspect_host_console(
     username: String,
     password: String,
 ) -> Result<HostConsoleSnapshot, String> {
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
 
-    let cfg_req = client
-        .get(format!("{}/api/config", base))
-        .basic_auth(&username, Some(&password));
-
-    let resp = match cfg_req.send().await {
+    let cfg_req = client.get(format!("{}/api/config", base));
+    let (resp, auth) = match send_with_host_auth(&client, &base, &username, &password, cfg_req).await {
         Ok(r) => r,
         Err(e) => {
             return Ok(HostConsoleSnapshot {
@@ -217,14 +264,8 @@ pub async fn inspect_host_console(
         .map(|s| s.to_string());
 
     // Fetch /api/apps and /api/clients/list in parallel
-    let apps_fut = client
-        .get(format!("{}/api/apps", base))
-        .basic_auth(&username, Some(&password))
-        .send();
-    let clients_fut = client
-        .get(format!("{}/api/clients/list", base))
-        .basic_auth(&username, Some(&password))
-        .send();
+    let apps_fut = auth.apply(client.get(format!("{}/api/apps", base)), &username, &password).send();
+    let clients_fut = auth.apply(client.get(format!("{}/api/clients/list", base)), &username, &password).send();
 
     let (apps_res, clients_res) = tokio::join!(apps_fut, clients_fut);
 
@@ -271,6 +312,7 @@ pub async fn init_or_update_host_credentials(
     if new_username.trim().is_empty() || new_password.is_empty() {
         return Err("New username and password cannot be empty".to_string());
     }
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
 
@@ -282,14 +324,11 @@ pub async fn init_or_update_host_credentials(
         "confirmNewPassword": new_password,
     });
 
-    let mut req = client
-        .post(format!("{}/api/password", base))
-        .json(&payload);
-    if !current_username.trim().is_empty() {
-        req = req.basic_auth(current_username.trim(), Some(&current_password));
-    }
-
-    match req.send().await {
+    let req = client.post(format!("{}/api/password", base)).json(&payload);
+    let result = if !current_username.trim().is_empty() {
+        send_with_host_auth(&client, &base, current_username.trim(), &current_password, req).await.map(|(r,_)| r)
+    } else { req.send().await.map_err(|e| e.to_string()) };
+    match result {
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().await.unwrap_or_default();
             return Ok(ActionResult {
@@ -337,6 +376,7 @@ pub async fn init_or_update_host_credentials(
     }
 }
 
+#[cfg(test)]
 const APOLLO_PERM_LAUNCH: u32 = 0x0400_0000;
 pub const APOLLO_PERM_ALL: u32 = 0x071F_1F00;
 
@@ -399,14 +439,12 @@ pub async fn grant_apollo_client_permissions(
     password: String,
     client_name_filter: Option<String>,
 ) -> Result<ActionResult, String> {
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
 
-    let resp = client
-        .get(format!("{}/api/clients/list", base))
-        .basic_auth(&username, Some(&password))
-        .send()
-        .await
+    let (resp, auth) = send_with_host_auth(&client, &base, &username, &password,
+        client.get(format!("{}/api/clients/list", base))).await
         .map_err(|e| format!("无法连接主机管理接口 ({}): {}", base, e))?;
 
     let status = resp.status();
@@ -455,27 +493,9 @@ pub async fn grant_apollo_client_permissions(
     };
 
     let mut targets: Vec<&Value> = if let Some(ref fname) = filter_norm {
-        let exact: Vec<&Value> = list
-            .iter()
-            .filter(|item| {
-                needs_upgrade(item)
-                    && item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(|n| n.trim().to_ascii_lowercase() == *fname)
-                        .unwrap_or(false)
-            })
-            .collect();
-        if !exact.is_empty() {
-            exact
-        } else {
-            list.iter()
-                .filter(|item| {
-                    let perm = item.get("perm").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    (perm & APOLLO_PERM_LAUNCH) == 0
-                })
-                .collect()
-        }
+        let named: Vec<&Value> = list.iter().filter(|item| item.get("name").and_then(|v| v.as_str()).map(|n| n.trim().to_ascii_lowercase() == *fname).unwrap_or(false)).collect();
+        if named.is_empty() { return Err("新配对设备尚未出现在 Apollo 列表，不会更改其它设备权限".to_string()); }
+        named.into_iter().filter(|item| needs_upgrade(item)).collect()
     } else {
         list.iter().filter(|item| needs_upgrade(item)).collect()
     };
@@ -498,11 +518,8 @@ pub async fn grant_apollo_client_permissions(
             .and_then(|v| v.as_str())
             .unwrap_or("Client")
             .to_string();
-        let uresp = client
-            .post(format!("{}/api/clients/update", base))
-            .basic_auth(&username, Some(&password))
-            .json(&payload)
-            .send()
+        let uresp = auth.apply(client.post(format!("{}/api/clients/update", base)), &username, &password)
+            .json(&payload).send()
             .await
             .map_err(|e| format!("更新 Apollo 客户端权限失败: {}", e))?;
         if !uresp.status().is_success() {
@@ -526,6 +543,20 @@ pub async fn grant_apollo_client_permissions(
     })
 }
 
+// Sunshine's newer pairing API binds PIN approval to a specific pending request.
+// Match the full client name and reject ambiguous or malformed IDs instead of
+// approving the first request from the host's list.
+fn select_pending_pairing_id(value: &Value, name: &str) -> Result<Option<String>, String> {
+    let pairings = value.get("pairings").and_then(Value::as_array)
+        .ok_or("Host did not return a pending pairing list")?;
+    let mut matches = pairings.iter().filter(|p| p.get("name").and_then(Value::as_str) == Some(name));
+    let Some(pairing) = matches.next() else { return Ok(None); };
+    if matches.next().is_some() { return Err("Multiple pending clients share this pairing name; refusing ambiguous approval".into()); }
+    let id = pairing.get("id").and_then(Value::as_str).filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("Remote host returned an invalid pairing ID")?;
+    Ok(Some(id.to_string()))
+}
+
 pub async fn submit_host_pin(
     target: String,
     port: u16,
@@ -538,6 +569,7 @@ pub async fn submit_host_pin(
     if clean_pin.len() != 4 || !clean_pin.chars().all(|c| c.is_ascii_digit()) {
         return Err("PIN must be exactly 4 digits".to_string());
     }
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
     let name = if client_name.trim().is_empty() {
@@ -546,16 +578,36 @@ pub async fn submit_host_pin(
         client_name.trim()
     };
 
-    let resp = client
-        .post(format!("{}/api/pin", base))
-        .basic_auth(&username, Some(&password))
-        .json(&json!({ "pin": clean_pin, "name": name }))
-        .send()
-        .await
+    let url = format!("{}/api/pin", base);
+    let (resp, auth) = send_with_host_auth(&client, &base, &username, &password,
+        client.post(&url).json(&json!({ "pin": clean_pin, "name": name }))).await
         .map_err(|e| format!("Failed to reach {}/api/pin: {}", base, e))?;
 
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut text = resp.text().await.unwrap_or_default();
+    // Legacy Apollo/Sunshine accepts the PIN directly. New Sunshine rejects
+    // the old payload before any mutation and returns the required ID error.
+    if status.as_u16() == 400 && text.contains("pairing_id must contain exactly 32 hexadecimal characters") {
+        let mut pairing_id = None;
+        for _ in 0..12 {
+            let pending = auth.apply(client.get(&url), &username, &password).send().await
+                .map_err(|e| format!("Unable to read pending Sunshine pairings: {}", e))?;
+            if !pending.status().is_success() {
+                return Err(format!("Unable to list pending Sunshine pairings: {}", pending.status()));
+            }
+            let value: Value = pending.json().await.map_err(|_| "Invalid pending Sunshine pairing list")?;
+            pairing_id = select_pending_pairing_id(&value, name)?;
+            if pairing_id.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let pairing_id = pairing_id.ok_or("No pending Sunshine pairing matches this exact client name")?;
+        let approved = auth.apply(client.post(&url), &username, &password)
+            .timeout(Duration::from_secs(30))
+            .json(&json!({"pairing_id": pairing_id, "pin": clean_pin, "name": name}))
+            .send().await.map_err(|e| format!("Sunshine PIN approval failed: {}", e))?;
+        status = approved.status();
+        text = approved.text().await.unwrap_or_default();
+    }
     let json_ok = serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| v.get("status").and_then(|s| s.as_bool()))
@@ -696,14 +748,11 @@ pub async fn unpair_host_client(
     password: String,
     uuid: String,
 ) -> Result<ActionResult, String> {
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
-    let resp = client
-        .post(format!("{}/api/clients/unpair", base))
-        .basic_auth(&username, Some(&password))
-        .json(&json!({ "uuid": uuid }))
-        .send()
-        .await
+    let (resp, _) = send_with_host_auth(&client, &base, &username, &password,
+        client.post(format!("{}/api/clients/unpair", base)).json(&json!({ "uuid": uuid }))).await
         .map_err(|e| format!("Failed to unpair client: {}", e))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -725,16 +774,14 @@ pub async fn set_host_remote_api_access(
     password: String,
     allow_tailscale: bool,
 ) -> Result<ActionResult, String> {
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
 
-    let current: Value = client
-        .get(format!("{}/api/config", base))
-        .basic_auth(&username, Some(&password))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to read host config: {}", e))?
-        .json()
+    let (response, auth) = send_with_host_auth(&client, &base, &username, &password,
+        client.get(format!("{}/api/config", base))).await.map_err(|e| format!("Failed to read host config: {}", e))?;
+    if !response.status().is_success() { return Err(format!("Host config authorization failed (HTTP {})", response.status())); }
+    let current: Value = response.json()
         .await
         .map_err(|e| format!("Invalid config JSON: {}", e))?;
 
@@ -745,11 +792,8 @@ pub async fn set_host_remote_api_access(
     let mode = if allow_tailscale { "wan" } else { "pc" };
     map.insert("origin_web_ui_allowed".to_string(), Value::String(mode.to_string()));
 
-    let resp = client
-        .post(format!("{}/api/config", base))
-        .basic_auth(&username, Some(&password))
-        .json(&Value::Object(map))
-        .send()
+    let resp = auth.apply(client.post(format!("{}/api/config", base)), &username, &password)
+        .json(&Value::Object(map)).send()
         .await
         .map_err(|e| format!("Failed to save host config: {}", e))?;
 
@@ -775,13 +819,10 @@ pub async fn restart_host_via_api(
     username: String,
     password: String,
 ) -> Result<ActionResult, String> {
+    let _auth_operation = HOST_API_LOCK.lock().await;
     let base = host_base_url(&target, port)?;
     let client = build_host_http_client()?;
-    let resp = client
-        .post(format!("{}/api/restart", base))
-        .basic_auth(&username, Some(&password))
-        .send()
-        .await
+    let (resp, _) = send_with_host_auth(&client, &base, &username, &password, client.post(format!("{}/api/restart", base))).await
         .map_err(|e| format!("Failed to trigger restart via API: {}", e))?;
 
     if resp.status().is_success() {
@@ -887,7 +928,51 @@ pub async fn open_tailscale_in_app_login(app: AppHandle) -> Result<ActionResult,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selects_only_one_exact_pending_sunshine_request() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let value = serde_json::json!({"pairings":[{"id":id,"name":"Ryan [TS-1]"},{"id":"ffffffffffffffffffffffffffffffff","name":"other"}]});
+        assert_eq!(super::select_pending_pairing_id(&value, "Ryan [TS-1]").unwrap().as_deref(), Some(id));
+        assert_eq!(super::select_pending_pairing_id(&value, "Ryan").unwrap(), None);
+        let ambiguous = serde_json::json!({"pairings":[{"id":id,"name":"Ryan"},{"id":id,"name":"Ryan"}]});
+        assert!(super::select_pending_pairing_id(&ambiguous,"Ryan").is_err());
+        let malformed = serde_json::json!({"pairings":[{"id":"1234","name":"Ryan"}]});
+        assert!(super::select_pending_pairing_id(&malformed,"Ryan").is_err());
+    }
+
     use super::*;
+
+    #[test]
+    fn parses_only_auth_cookie_without_exposing_attributes() {
+        assert_eq!(parse_auth_cookie("auth=abc!%&()=-123; Secure; Path=/").unwrap().to_str().unwrap(), "auth=abc!%&()=-123");
+        assert!(parse_auth_cookie("other=value; Secure").is_none());
+        assert!(parse_auth_cookie("auth=bad token").is_none());
+    }
+
+    #[tokio::test]
+    async fn retries_apollo_cookie_auth_and_keeps_basic_compatibility() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn mock(cookie_mode: bool) -> String {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            tokio::spawn(async move {
+                for i in 0..if cookie_mode { 3 } else { 1 } {
+                    let (mut socket, _) = server.accept().await.unwrap();
+                    let mut raw = Vec::new(); let mut chunk = [0u8; 1024];
+                    loop { let n=socket.read(&mut chunk).await.unwrap(); if n==0 {break;} raw.extend_from_slice(&chunk[..n]); if raw.windows(4).any(|w|w==b"\r\n\r\n") {break;} }
+                    let request=String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    let response=match (cookie_mode,i) {
+                        (true,0)=>{assert!(request.contains("authorization: basic"));"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+                        (true,1)=>{assert!(request.starts_with("post /api/login "));"HTTP/1.1 200 OK\r\nSet-Cookie: auth=fixture!%&()=-123; Secure; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+                        (true,2)=>{assert!(request.contains("cookie: auth=fixture!%&()=-123"));assert!(!request.contains("authorization: basic"));"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+                        (false,0)=>{assert!(request.contains("authorization: basic"));"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"}, _=>unreachable!(),
+                    };socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });format!("http://{}",addr)
+        }
+        let client=Client::builder().no_proxy().build().unwrap();
+        for mode in [false,true] {let base=mock(mode).await;let (res,auth)=send_with_host_auth(&client,&base,"test","fixture",client.get(format!("{}/api/config",base))).await.unwrap();assert!(res.status().is_success());assert_eq!(matches!(auth,HostAuth::Cookie(_)),mode);}
+    }
 
     #[test]
     fn parses_apollo_sunshine_apps_and_clients() {

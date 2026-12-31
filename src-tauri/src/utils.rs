@@ -334,13 +334,22 @@ pub fn find_apollo_bin() -> Option<String> {
     }
 }
 
+// Apollo ships a binary named sunshine.exe. Never classify that binary as legacy Sunshine.
+#[cfg(any(target_os = "windows", test))]
+fn is_distinct_windows_sunshine(candidate: &str, apollo: Option<&str>) -> bool {
+    let normalized = candidate.replace('\\', "/").to_ascii_lowercase();
+    if normalized.split('/').any(|part| part == "apollo") { return false; }
+    !apollo.map(|p| p.replace('\\', "/").eq_ignore_ascii_case(&normalized)).unwrap_or(false)
+}
+
 pub fn find_sunshine_bin() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let candidates = [
+            "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
+            "/Applications/Sunshine.app/Contents/MacOS/sunshine",
             "/opt/homebrew/bin/sunshine",
             "/usr/local/bin/sunshine",
-            "/Applications/Sunshine.app/Contents/MacOS/sunshine",
         ];
         for c in candidates {
             if Path::new(c).is_file() {
@@ -360,7 +369,19 @@ pub fn find_sunshine_bin() -> Option<String> {
                 return Some(c.to_string());
             }
         }
-        find_in_path("sunshine.exe")
+        let apollo = find_apollo_bin();
+        for dir in enriched_path().split(';').filter(|d| !d.is_empty()) {
+            let candidate = Path::new(dir).join("sunshine.exe");
+            if !candidate.is_file() { continue; }
+            let resolved = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+            let candidate_str = candidate.to_string_lossy();
+            let resolved_str = resolved.to_string_lossy();
+            if is_distinct_windows_sunshine(&candidate_str, apollo.as_deref())
+                && is_distinct_windows_sunshine(&resolved_str, apollo.as_deref()) {
+                return Some(candidate_str.into_owned());
+            }
+        }
+        None
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -395,6 +416,12 @@ pub fn validate_host_target(raw: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn distinguishes_apollo_from_sunshine_executable() {
+        assert!(!is_distinct_windows_sunshine(r"C:\Program Files\Apollo\sunshine.exe", None));
+        assert!(!is_distinct_windows_sunshine(r"D:\Custom\sunshine.exe", Some(r"d:\custom\SUNSHINE.EXE")));
+        assert!(is_distinct_windows_sunshine(r"C:\Program Files\Sunshine\sunshine.exe", Some(r"C:\Program Files\Apollo\sunshine.exe")));
+    }
     #[test]
     fn tailnet_ipv4_range_boundaries() {
         for ip in ["100.64.0.0", "100.127.255.255"] { assert!(is_tailnet_ipv4(ip)); }

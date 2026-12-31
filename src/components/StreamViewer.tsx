@@ -16,7 +16,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { api } from "../api";
-import { domCodeToVk, eventModifiersMask } from "../streaming/keycodes";
+import { domCodeToVk, eventModifiersMask, keyboardEventCode } from "../streaming/keycodes";
 import { BuiltinOpusPlayer, BuiltinVideoDecoder, StreamStats } from "../streaming/webcodecs";
 import { BuiltinStreamSession, EscHoldEvent, Language } from "../types";
 
@@ -75,8 +75,10 @@ export function StreamViewer({
   const videoRef = useRef<BuiltinVideoDecoder | null>(null);
 
   const [session, setSession] = useState<BuiltinStreamSession>(initialSession);
-  const [autoFitWindow, setAutoFitWindow] = useState<boolean>(adaptiveResolution);
+  const [autoFitWindow, setAutoFitWindow] = useState<boolean>(adaptiveResolution && !initialSession.networkLimited);
   const [resizingTo, setResizingTo] = useState<string | null>(null);
+  const [retryingStartup, setRetryingStartup] = useState(false);
+  const startupRetryAttemptedRef = useRef(false);
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
     w: Math.max(1, window.innerWidth),
     h: Math.max(1, window.innerHeight),
@@ -109,7 +111,7 @@ export function StreamViewer({
   const exitingRef = useRef(false);
   exitingRef.current = exitingMode !== null;
   const resizingRef = useRef(false);
-  resizingRef.current = resizingTo !== null;
+  resizingRef.current = resizingTo !== null || retryingStartup;
   const autoFitRef = useRef(autoFitWindow);
   autoFitRef.current = autoFitWindow;
   const sessionSizeRef = useRef({ w: session.width, h: session.height });
@@ -383,6 +385,7 @@ export function StreamViewer({
         if (disposed) return;
         firstFrameElapsed = Math.round(performance.now() - viewerStarted);
         setViewerFirstFrameMs(firstFrameElapsed);
+        setErrorMsg(null);
         if (session.sessionId !== undefined) {
           void api.builtinRecordViewerMetrics({ sessionId: session.sessionId, firstFrameMs: firstFrameElapsed,
             renderedFps: 0, decodedFrames: 1, droppedFrames: 0, decodeQueue: 0 }).catch(() => {});
@@ -404,6 +407,44 @@ export function StreamViewer({
       setErrorMsg(null);
       requestIdr();
     };
+
+    // Some host engines accept RTSP/ENet while their first capture session
+    // never produces media. Request an IDR first, then do one clean restart
+    // instead of keeping the viewer black indefinitely.
+    const idrTimer = window.setTimeout(() => {
+      if (!disposed && firstFrameElapsed === undefined && !exitingRef.current &&
+          !resizingRef.current && ws.readyState === WebSocket.OPEN) requestIdr();
+    }, 4000);
+    const firstFrameTimer = window.setTimeout(async () => {
+      if (disposed || firstFrameElapsed !== undefined || exitingRef.current) return;
+      if (showExitModalRef.current || resizingRef.current || startupRetryAttemptedRef.current ||
+          ws.readyState !== WebSocket.OPEN) {
+        setErrorMsg(lang === "zh"
+          ? "主机已连接但未返回视频首帧，请刷新关键帧或断开重连。"
+          : "Connected, but the host has not sent a video frame. Retry a keyframe or reconnect.");
+        return;
+      }
+      startupRetryAttemptedRef.current = true;
+      resizingRef.current = true;
+      setRetryingStartup(true);
+      setErrorMsg(null);
+      try {
+        // Existing lifecycle-serialized reconnect path: same target/app and
+        // same resolution; gracefully cleans up the failed session first.
+        const next = await api.builtinResizeStream(session.width, session.height);
+        if (!disposed) setSession(next);
+      } catch (e) {
+        if (!disposed) {
+          setErrorMsg(String(e));
+          if (ws.readyState !== WebSocket.OPEN) setStatus("closed");
+        }
+      } finally {
+        if (!disposed) {
+          resizingRef.current = false;
+          setRetryingStartup(false);
+        }
+      }
+    }, 10000);
 
     ws.onmessage = (ev: MessageEvent) => {
       if (disposed || !(ev.data instanceof ArrayBuffer)) return;
@@ -447,6 +488,9 @@ export function StreamViewer({
             fps: video.renderedFps,
             kbps: parsed.kbps ?? 0,
             hostLatencyMs: parsed.hostLatencyMs ?? 0,
+            networkRttMs: parsed.networkRttMs ?? undefined,
+            networkJitterMs: parsed.networkJitterMs ?? undefined,
+            videoRecoveryRequests: parsed.videoRecoveryRequests ?? 0,
             codec: parsed.codec ?? session.codec,
             uptimeSec: parsed.uptimeSec ?? 0,
             decodedFrames: video.decodedFrames,
@@ -470,15 +514,16 @@ export function StreamViewer({
 
     // Keyboard listeners attached to window while viewing remote desktop
     const onKeyDown = (e: KeyboardEvent) => {
+      const code = keyboardEventCode(e);
       if (showExitModalRef.current) {
-        if (e.code === "Escape" && !exitingRef.current) {
+        if (code === "Escape" && !exitingRef.current) {
           e.preventDefault();
           setShowExitModal(false);
         }
         return;
       }
       // Emergency exit combo: Ctrl + Alt/Option + Shift + Q -> open confirmation modal
-      if (e.ctrlKey && e.altKey && e.shiftKey && e.code === "KeyQ") {
+      if (e.ctrlKey && e.altKey && e.shiftKey && code === "KeyQ") {
         e.preventDefault();
         openExitDialog();
         return;
@@ -488,7 +533,7 @@ export function StreamViewer({
         e.ctrlKey &&
         e.altKey &&
         !e.metaKey &&
-        (e.code === "KeyM" || (e.shiftKey && e.code === "KeyZ"))
+        (code === "KeyM" || (e.shiftKey && code === "KeyZ"))
       ) {
         e.preventDefault();
         void applyMouseMode(!relMouseRef.current);
@@ -496,12 +541,12 @@ export function StreamViewer({
       }
       // Native 250Hz OS hardware polling in Rust handles 3s hold-Esc unlock (immune to WKWebView/IME);
       // suppress key-repeat spam of Esc while locked so games don't flicker menus during a 3s hold.
-      if (e.code === "Escape" && relMouseRef.current && e.repeat) {
+      if (code === "Escape" && relMouseRef.current && e.repeat) {
         e.preventDefault();
         return;
       }
 
-      const vk = domCodeToVk(e.code, swapCmdRef.current);
+      const vk = domCodeToVk(code, swapCmdRef.current);
       if (vk === null) return;
       e.preventDefault();
       const buf = new ArrayBuffer(5);
@@ -514,8 +559,9 @@ export function StreamViewer({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      const code = keyboardEventCode(e);
       if (showExitModalRef.current) return;
-      const vk = domCodeToVk(e.code, swapCmdRef.current);
+      const vk = domCodeToVk(code, swapCmdRef.current);
       if (vk === null) return;
       e.preventDefault();
       const buf = new ArrayBuffer(5);
@@ -569,8 +615,8 @@ export function StreamViewer({
       if (disposed) fn(); else unlistenCloseReq = fn;
     });
 
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
     document.addEventListener("fullscreenchange", onFsChange);
     document.addEventListener("pointerlockchange", onPlChange);
 
@@ -579,6 +625,8 @@ export function StreamViewer({
 
     return () => {
       disposed = true;
+      window.clearTimeout(idrTimer);
+      window.clearTimeout(firstFrameTimer);
       window.clearTimeout(hudTimer);
       if (hudHideTimerRef.current !== null) {
         window.clearTimeout(hudHideTimerRef.current);
@@ -590,8 +638,8 @@ export function StreamViewer({
       unlistenEscHold?.();
       unlistenCloseReq?.();
       void api.builtinSetMouseLock(false).catch(() => {});
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
       document.removeEventListener("fullscreenchange", onFsChange);
       document.removeEventListener("pointerlockchange", onPlChange);
       try {
@@ -666,6 +714,8 @@ export function StreamViewer({
   };
 
   const handleMouseBtn = (e: React.MouseEvent<HTMLCanvasElement>, down: boolean) => {
+    // Preventing the default click also prevents WebView2 from focusing an unfocusable canvas.
+    if (down) e.currentTarget.focus({ preventScroll: true });
     e.preventDefault();
     audioRef.current?.resume();
     if (relativeMouse && !isMacClient && document.pointerLockElement !== canvasRef.current) {
@@ -752,10 +802,10 @@ export function StreamViewer({
             <div className="hud-meta">
               <strong className="hud-host">{hostLabel}</strong>
               <span className="hud-stats mono" title={session.connectTimings
-                ? `Route ${session.connectTimings.routeMs} ms · Server info ${session.connectTimings.serverInfoMs} ms · Handshake ${session.connectTimings.handshakeMs} ms · Cleanup ${session.connectTimings.previousCleanupMs} ms · Backend total ${session.connectTimings.totalMs} ms · Viewer first frame ${viewerFirstFrameMs ?? "…"} ms · Dropped ${stats.droppedFrames}`
+                ? `Route ${session.connectTimings.routeMs} ms · Server info ${session.connectTimings.serverInfoMs} ms · Handshake ${session.connectTimings.handshakeMs} ms · Cleanup ${session.connectTimings.previousCleanupMs} ms · Backend total ${session.connectTimings.totalMs} ms · Viewer first frame ${viewerFirstFrameMs ?? "…"} ms · Dropped ${stats.droppedFrames} · RTT ${stats.networkRttMs?.toFixed(0) ?? "?"}ms · Jitter ${stats.networkJitterMs?.toFixed(0) ?? "?"}ms · Recovery ${stats.videoRecoveryRequests ?? 0} · Target ${session.effectiveBitrateKbps ? session.effectiveBitrateKbps / 1000 : "?"}Mbps`
                 : undefined}>
                 {session.appTitle} · {frameSize.w}×{frameSize.h} · {stats.fps}fps ·{" "}
-                {(stats.kbps / 1000).toFixed(1)}Mbps · {stats.hostLatencyMs}ms · {stats.codec}
+                {(stats.kbps / 1000).toFixed(1)}Mbps · {stats.networkRttMs != null ? `RTT ${Math.round(stats.networkRttMs)}ms` : `Host ${stats.hostLatencyMs}ms`} · {stats.codec}
               </span>
             </div>
 
@@ -916,7 +966,7 @@ export function StreamViewer({
                     ? "Locked (No AX) · "
                     : "Locked · "
                 : ""}
-              {stats.fps}fps · {stats.hostLatencyMs}ms
+              {stats.fps}fps · {stats.networkRttMs != null ? `RTT ${Math.round(stats.networkRttMs)}ms` : `Host ${stats.hostLatencyMs}ms`}
             </span>
             <ChevronDown size={12} />
           </button>
@@ -971,6 +1021,8 @@ export function StreamViewer({
       <canvas
         key={session.wsUrl}
         ref={canvasRef}
+        tabIndex={0}
+        aria-label="Remote desktop"
         className={`stream-canvas ${relativeMouse ? "locked-cursor" : ""}`}
         width={frameSize.w}
         height={frameSize.h}
@@ -986,9 +1038,11 @@ export function StreamViewer({
       {resizingTo && !showExitModal && <div className="stream-resize-veil" />}
 
       {/* Connecting / Resizing / Error Overlay */}
-      {!showExitModal && (resizingTo || status !== "live" || stats.decodedFrames === 0 || errorMsg) && (
+      {!showExitModal && (retryingStartup || resizingTo || status !== "live" || stats.decodedFrames === 0 || errorMsg) && (
         <div className="stream-overlay-banner">
-          {resizingTo ? (
+          {retryingStartup ? (
+            <span>{lang === "zh" ? "主机未返回首帧，正在自动重连一次..." : "No first frame; reconnecting once..."}</span>
+          ) : resizingTo ? (
             <span>
               {lang === "zh"
                 ? `正在将远程虚拟显示器适配到 ${resizingTo}，请稍候 1–2 秒...`
