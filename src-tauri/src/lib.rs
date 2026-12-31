@@ -683,6 +683,49 @@ fn delete_host_profile(app: AppHandle, host_id: String) -> Result<AppConfig, Str
     storage::delete_host(&app, &host_id)
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_TRAY_ID: &str = "tailstream-background";
+
+#[cfg(target_os = "windows")]
+fn show_main_from_tray(app: &AppHandle) {
+    if app.state::<WindowLifecycle>().exiting.load(Ordering::SeqCst) { return; }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+        telemetry::record("tray_open_main", serde_json::json!({}));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn setup_windows_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItem::with_id(app, "tailstream-open", "打开 TailStream / Open", true, None::<&str>)?;
+    let exit = MenuItem::with_id(app, "tailstream-exit", "退出（停止被控） / Exit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &exit])?;
+    let mut tray = TrayIconBuilder::with_id(WINDOWS_TRAY_ID)
+        .tooltip("TailStream — 后台运行 / Running")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tailstream-open" => show_main_from_tray(app),
+            "tailstream-exit" => request_app_shutdown(app.clone()),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
+                show_main_from_tray(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -694,6 +737,12 @@ pub fn run() {
             if let Ok(path) = app.path().app_log_dir() {
                 telemetry::init(path);
                 telemetry::record("app_started", serde_json::json!({}));
+            }
+            #[cfg(target_os = "windows")]
+            if let Err(err) = setup_windows_tray(app) {
+                // Keep the app usable if Explorer's notification area is not ready.
+                // The close handler then minimizes instead of hiding.
+                telemetry::record("tray_setup_failed", serde_json::json!({"error":err.to_string()}));
             }
             Ok(())
         })
@@ -723,6 +772,23 @@ pub fn run() {
                     }
                 } else if window.label() == "main" {
                     api.prevent_close();
+                    #[cfg(target_os = "windows")]
+                    {
+                        // The host bridge belongs to the application, not to its
+                        // visible window. Keep it running until explicit tray Exit.
+                        let app = window.app_handle();
+                        if app.tray_by_id(WINDOWS_TRAY_ID).is_some() {
+                            if window.hide().is_ok() {
+                                telemetry::record("main_hidden_to_tray", serde_json::json!({}));
+                            } else {
+                                let _ = window.minimize();
+                            }
+                        } else {
+                            let _ = window.minimize();
+                            telemetry::record("main_minimized_tray_unavailable", serde_json::json!({}));
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     request_app_shutdown(window.app_handle().clone());
                 }
             }

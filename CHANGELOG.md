@@ -1,6 +1,10 @@
 # Changelog
 
-## 2.1.1
+## 2.1.2
+
+- Windows main-window close now hides to the system tray, keeping the private Tailnet and host service online. Restore the window by clicking the tray icon; only explicit Exit stops the host.
+
+## 2.1.1 (unpublished QA tag)
 
 - Host Mode now automatically includes Ferry-compatible macOS Screen Sharing and Windows RDP over the private embedded Tailnet, without a separate switch. Existing system authentication is preserved.
 - Restored macOS high-performance Screen Sharing audio, video and virtual displays through isolated, bidirectional UDP forwarding.
