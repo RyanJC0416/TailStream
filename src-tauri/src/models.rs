@@ -85,6 +85,8 @@ pub struct TailscaleInfo {
     pub self_ip: Option<String>,
     pub self_host_name: Option<String>,
     pub self_dns_name: Option<String>,
+    #[serde(default)]
+    pub local_interface_ips: Vec<String>,
     pub online: bool,
     pub has_system_100_route: bool,
     pub ferry_detected: bool,
@@ -137,6 +139,8 @@ pub struct SystemSnapshot {
     pub os: String,
     pub arch: String,
     pub hostname: String,
+    #[serde(default)]
+    pub local_host_names: Vec<String>,
     pub timestamp: String,
     pub tailscale: TailscaleInfo,
     pub moonlight: SoftwareStatus,

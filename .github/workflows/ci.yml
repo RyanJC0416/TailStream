@@ -39,6 +39,9 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+      - name: Run Go sidecar tests
+        working-directory: tsnet-core
+        run: go test ./...
       - name: Build built-in tsnet sidecar
         shell: bash
         working-directory: tsnet-core
@@ -46,6 +49,8 @@ jobs:
           mkdir -p ../src-tauri/binaries
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o ../src-tauri/binaries/${{ matrix.sidecar }} .
       - run: npm ci
+      - name: Device filtering regression tests
+        run: node --experimental-strip-types --test tests/device-filter.test.mjs
       - run: npm run build
       - name: Rust unit tests & compilation check
         working-directory: src-tauri

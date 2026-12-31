@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Languages,
@@ -17,6 +17,7 @@ import { RescueTab } from "./components/RescueTab";
 import { StreamViewer } from "./components/StreamViewer";
 import { getDict } from "./i18n";
 import {
+  ActiveStreamWindowInfo,
   AppConfig,
   BuiltinStreamSession,
   BuiltinTsnetStatus,
@@ -27,6 +28,52 @@ import {
   Language,
   SystemSnapshot,
 } from "./types";
+
+function StreamWindowRoot() {
+  const [meta, setMeta] = useState<ActiveStreamWindowInfo | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    let eventSeen = false;
+    let unlisten: (() => void) | undefined;
+    const load = async () => {
+      unlisten = await api.onStreamWindowMeta((next) => {
+        eventSeen = true;
+        if (alive) setMeta(next);
+      });
+      if (!alive) { unlisten(); return; }
+      const initial = await api.builtinGetActiveStream().catch(() => null);
+      if (alive && !eventSeen) setMeta(initial);
+    };
+    void load().catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, []);
+
+  if (!meta) {
+    return (
+      <div className="stream-viewport">
+        <div className="stream-overlay-banner">正在初始化远程桌面窗口...</div>
+      </div>
+    );
+  }
+
+  return (
+    <StreamViewer
+      key={meta.session.wsUrl}
+      session={meta.session}
+      hostLabel={meta.hostLabel}
+      lang={meta.lang === "en" ? "en" : "zh"}
+      isMacClient={meta.isMacClient}
+      adaptiveResolution={Boolean(meta.adaptiveResolution)}
+      onExit={async (quitRemoteApp) => {
+        await api.builtinStopStream(quitRemoteApp);
+      }}
+    />
+  );
+}
 
 type TabId = "devices" | "host" | "doctor" | "rescue";
 
@@ -44,6 +91,21 @@ export function App() {
   const [pairedKeys, setPairedKeys] = useState<string[]>([]);
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [refreshing, setRefreshing] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [discoveryLoaded, setDiscoveryLoaded] = useState(false);
+  const tsnetPollRef = useRef<Promise<BuiltinTsnetStatus | null> | null>(null);
+  const refreshTsnet = useCallback(() => {
+    if (tsnetPollRef.current) return tsnetPollRef.current;
+    const pending = api.tsnetStatus().then((result) => {
+      setTsnet(result);
+      return result;
+    }).catch(() => null);
+    tsnetPollRef.current = pending;
+    void pending.finally(() => {
+      if (tsnetPollRef.current === pending) tsnetPollRef.current = null;
+    });
+    return pending;
+  }, []);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   // Active Built-in Fullscreen Remote Desktop Stream!
@@ -78,26 +140,27 @@ export function App() {
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [snap, ts, paired] = await Promise.all([
+      const [snap, , paired] = await Promise.all([
         api.getSystemSnapshot(),
-        api.tsnetStatus().catch(() => null),
+        refreshTsnet(),
         api.builtinPairedHosts().catch(() => []),
       ]);
       setSnapshot(snap);
-      if (ts) setTsnet(ts);
       setPairedKeys(paired);
     } catch (e) {
       notify(String(e), true);
     } finally {
+      setDiscoveryLoaded(true);
       setRefreshing(false);
     }
-  }, [notify]);
+  }, [notify, refreshTsnet]);
 
   useEffect(() => {
     api
       .getAppConfig()
       .then((cfg) => setConfig(cfg))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setConfigLoaded(true));
     refreshAll();
 
     let unlistenLog: (() => void) | null = null;
@@ -107,19 +170,24 @@ export function App() {
       unlistenLog = fn;
     });
 
+    let unlistenStreamEnd: (() => void) | null = null;
+    api.onStreamSessionEnded(() => {
+      setActiveStream(null);
+    }).then((fn) => {
+      unlistenStreamEnd = fn;
+    });
+
     // Poll built-in tsnet status every 2.5s so browser sign-in reflects immediately
     const poll = setInterval(() => {
-      api
-        .tsnetStatus()
-        .then((ts) => setTsnet(ts))
-        .catch(() => {});
+      void refreshTsnet();
     }, 2500);
 
     return () => {
       unlistenLog?.();
+      unlistenStreamEnd?.();
       clearInterval(poll);
     };
-  }, [refreshAll]);
+  }, [refreshAll, refreshTsnet]);
 
   const toggleLanguage = async () => {
     const next: Language = lang === "zh" ? "en" : "zh";
@@ -223,6 +291,26 @@ export function App() {
     }
   };
 
+  const handleEnterStream = async (
+    session: BuiltinStreamSession,
+    hostLabel: string,
+    adaptiveResolution: boolean,
+  ) => {
+    setActiveStream({ session, hostLabel });
+    try {
+      await api.builtinOpenStreamWindow({
+        session,
+        hostLabel,
+        lang,
+        isMacClient: snapshot?.os === "macos",
+        adaptiveResolution,
+      });
+    } catch (e) {
+      setActiveStream(null);
+      notify(String(e), true);
+    }
+  };
+
   const handleExitStream = async () => {
     setActiveStream(null);
     try {
@@ -231,19 +319,6 @@ export function App() {
       // ignore
     }
   };
-
-  // Full-window takeover when actively viewing a remote desktop!
-  if (activeStream) {
-    return (
-      <StreamViewer
-        session={activeStream.session}
-        hostLabel={activeStream.hostLabel}
-        lang={lang}
-        isMacClient={snapshot?.os === "macos"}
-        onExit={handleExitStream}
-      />
-    );
-  }
 
   const tsnetRunning = tsnet?.backendState === "Running";
   const warnCount =
@@ -353,6 +428,21 @@ export function App() {
                 {lang === "zh" ? "本机可被远程控制" : "Host Bridge Active"}
               </span>
             )}
+            {activeStream && (
+              <div className="btn-row" style={{ gap: 6 }}>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void api.builtinFocusStreamWindow()}
+                >
+                  {lang === "zh"
+                    ? `切回联机：${activeStream.hostLabel}`
+                    : `Focus: ${activeStream.hostLabel}`}
+                </button>
+                <button className="btn btn-sm btn-danger" onClick={() => void handleExitStream()}>
+                  {lang === "zh" ? "断开远程" : "Disconnect"}
+                </button>
+              </div>
+            )}
           </div>
           <div className="topbar-right">
             <button className="btn btn-sm" onClick={toggleLanguage}>
@@ -378,10 +468,13 @@ export function App() {
               tsnet={tsnet}
               config={config}
               pairedKeys={pairedKeys}
+              initialReady={configLoaded && discoveryLoaded}
               onRefreshAll={refreshAll}
               onSaveHost={handleSaveHost}
               onDeleteHost={handleDeleteHost}
-              onEnterStream={(session, hostLabel) => setActiveStream({ session, hostLabel })}
+              onEnterStream={(session, hostLabel, adaptive) =>
+                void handleEnterStream(session, hostLabel, adaptive)
+              }
               onQuickPing={(ip) => {
                 setDoctorTarget(ip);
                 setDoctorAutoRun("ping");
@@ -410,6 +503,7 @@ export function App() {
               t={t}
               lang={lang}
               snapshot={snapshot}
+              tsnet={tsnet}
               config={config}
               initialTarget={doctorTarget}
               autoRunMode={doctorAutoRun}
@@ -451,4 +545,10 @@ export function App() {
   );
 }
 
-export default App;
+export default function AppEntry() {
+  const isStreamView =
+    typeof window !== "undefined" &&
+    ((window as unknown as { __TAILSTREAM_VIEW__?: string }).__TAILSTREAM_VIEW__ === "stream" ||
+      new URLSearchParams(window.location.search).get("view") === "stream");
+  return isStreamView ? <StreamWindowRoot /> : <App />;
+}

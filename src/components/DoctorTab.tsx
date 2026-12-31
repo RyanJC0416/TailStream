@@ -12,6 +12,7 @@ import { api } from "../api";
 import { Dict } from "../i18n";
 import {
   AppConfig,
+  BuiltinTsnetStatus,
   Language,
   PingResult,
   PortProbeResult,
@@ -22,6 +23,7 @@ interface Props {
   t: Dict;
   lang: Language;
   snapshot: SystemSnapshot | null;
+  tsnet: BuiltinTsnetStatus | null;
   config: AppConfig;
   initialTarget: string;
   autoRunMode: "ping" | "probe" | null;
@@ -34,6 +36,7 @@ export function DoctorTab({
   t,
   lang,
   snapshot,
+  tsnet,
   config,
   initialTarget,
   autoRunMode,
@@ -41,8 +44,13 @@ export function DoctorTab({
   onQuickFix,
   onNotify,
 }: Props) {
+  const activePeers = (tsnet?.peers?.length ? tsnet.peers : snapshot?.tailscale.peers) ?? [];
+  const defaultPeerIp =
+    activePeers.find((p) => p.os.toLowerCase().includes("win"))?.ip ||
+    activePeers[0]?.ip ||
+    "";
   const [target, setTarget] = useState(
-    initialTarget || config.hosts[0]?.ip || snapshot?.tailscale.peers[0]?.ip || "",
+    initialTarget || config.hosts[0]?.ip || defaultPeerIp,
   );
   const [pingRes, setPingRes] = useState<PingResult | null>(null);
   const [portRes, setPortRes] = useState<PortProbeResult | null>(null);
@@ -115,7 +123,9 @@ export function DoctorTab({
     }
   };
 
-  const peerChips = snapshot?.tailscale.peers.slice(0, 6) ?? [];
+  const peerChips = activePeers
+    .filter((p) => p.ip !== tsnet?.selfIp && p.ip !== snapshot?.tailscale.selfIp)
+    .slice(0, 6);
 
   return (
     <div>

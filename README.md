@@ -1,6 +1,6 @@
-# TailStream v2.0 — All-in-One Remote Desktop & Streaming App
+# TailStream v2.1 — All-in-One Remote Desktop & Streaming App
 
-An all-in-one cross-platform remote desktop & game streaming desktop app (**macOS & Windows**) inspired by **UU远程 / ToDesk / Ferry**, powered natively under the hood by **Tailscale (`tsnet`) + Moonlight (`moonlight-common-rust` + WebCodecs) + Apollo / Sunshine**.
+An all-in-one cross-platform remote desktop & game streaming desktop app (**macOS Apple Silicon & Windows x64**) inspired by **UU远程 / ToDesk / Ferry**, powered natively under the hood by **Tailscale (`tsnet`) + Moonlight (`moonlight-common-rust` + WebCodecs) + Apollo / Sunshine**.
 
 ## What's Built-In (Zero External Tailscale / Moonlight / Browser Required)
 

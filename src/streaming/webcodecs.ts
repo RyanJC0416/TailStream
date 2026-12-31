@@ -11,90 +11,174 @@ export interface StreamStats {
   droppedFrames: number;
 }
 
-function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
-  const nalus: Uint8Array[] = [];
-  const len = data.length;
-  let i = 0;
-  let start = -1;
+// Fast WebGL GPU zero-copy VideoFrame presenter (fallback to 2D canvas only if WebGL unavailable).
+// Renders directly on VideoDecoder.output without macOS WKWebView's 60Hz requestAnimationFrame cap!
+class VideoFramePresenter {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGLRenderingContext | null = null;
+  private tex: WebGLTexture | null = null;
+  private program: WebGLProgram | null = null;
+  private buffer: WebGLBuffer | null = null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
+  private vpW = 0;
+  private vpH = 0;
+  private onFrameSizeCb?: (w: number, h: number) => void;
 
-  while (i < len) {
-    let scLen = 0;
-    if (i + 3 < len && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
-      scLen = 4;
-    } else if (i + 2 < len && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
-      scLen = 3;
-    }
-    if (scLen > 0) {
-      if (start >= 0 && i > start) {
-        nalus.push(data.subarray(start, i));
-      }
-      i += scLen;
-      start = i;
+  constructor(canvas: HTMLCanvasElement, onFrameSize?: (w: number, h: number) => void) {
+    this.canvas = canvas;
+    this.onFrameSizeCb = onFrameSize;
+    const gl =
+      (canvas.getContext("webgl2", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: "high-performance",
+      }) as WebGLRenderingContext | null) ||
+      (canvas.getContext("webgl", {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: "high-performance",
+      }) as WebGLRenderingContext | null);
+
+    if (gl && this.initWebGL(gl)) {
+      this.gl = gl;
     } else {
-      i++;
+      this.ctx2d = canvas.getContext("2d", { alpha: false });
     }
   }
-  if (start >= 0 && start < len) {
-    nalus.push(data.subarray(start, len));
+
+  private initWebGL(gl: WebGLRenderingContext): boolean {
+    const vsSrc = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      varying vec2 vUv;
+      uniform sampler2D uTex;
+      void main() {
+        gl_FragColor = texture2D(uTex, vUv);
+      }
+    `;
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return false;
+
+    const prog = gl.createProgram();
+    if (!prog) return false;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+    gl.useProgram(prog);
+
+    // Single oversized triangle covering [-1, 1] clip space (faster than 2-triangle quad)
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, "aPos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    if (!tex) return false;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.viewport(0, 0, this.canvas.width || 1, this.canvas.height || 1);
+    this.vpW = this.canvas.width || 0;
+    this.vpH = this.canvas.height || 0;
+    this.tex = tex;
+    this.program = prog;
+    this.buffer = vbo;
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return true;
   }
-  return nalus;
-}
 
-function buildAvcC(sps: Uint8Array, pps: Uint8Array): { codec: string; description: Uint8Array } {
-  const profile = sps[1] ?? 0x64;
-  const compat = sps[2] ?? 0x00;
-  const level = sps[3] ?? 0x33;
-  const hex = (b: number) => b.toString(16).padStart(2, "0");
-  const codec = `avc1.${hex(profile)}${hex(compat)}${hex(level)}`;
-
-  const desc = new Uint8Array(11 + sps.length + pps.length);
-  let off = 0;
-  desc[off++] = 1; // configurationVersion
-  desc[off++] = profile;
-  desc[off++] = compat;
-  desc[off++] = level;
-  desc[off++] = 0xff; // 4-byte lengthSizeMinusOne
-  desc[off++] = 0xe1; // numOfSPS = 1
-  desc[off++] = (sps.length >> 8) & 0xff;
-  desc[off++] = sps.length & 0xff;
-  desc.set(sps, off);
-  off += sps.length;
-  desc[off++] = 1; // numOfPPS = 1
-  desc[off++] = (pps.length >> 8) & 0xff;
-  desc[off++] = pps.length & 0xff;
-  desc.set(pps, off);
-
-  return { codec, description: desc };
-}
-
-function nalusToAvccPayload(nalus: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const n of nalus) total += 4 + n.length;
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer);
-  let off = 0;
-  for (const n of nalus) {
-    view.setUint32(off, n.length, false);
-    off += 4;
-    out.set(n, off);
-    off += n.length;
+  public present(frame: VideoFrame) {
+    const w = frame.displayWidth || frame.codedWidth;
+    const h = frame.displayHeight || frame.codedHeight;
+    if (w <= 0 || h <= 0) return;
+    const sizeChanged = this.canvas.width !== w || this.canvas.height !== h || this.vpW !== w || this.vpH !== h;
+    if (sizeChanged) {
+      if (this.canvas.width !== w) this.canvas.width = w;
+      if (this.canvas.height !== h) this.canvas.height = h;
+      if (this.gl) {
+        this.gl.viewport(0, 0, w, h);
+      }
+      this.vpW = w;
+      this.vpH = h;
+      this.onFrameSizeCb?.(w, h);
+    }
+    if (this.gl && this.tex) {
+      this.gl.bindTexture(this.gl.TEXTURE_2D, this.tex);
+      this.gl.texImage2D(
+        this.gl.TEXTURE_2D,
+        0,
+        this.gl.RGBA,
+        this.gl.RGBA,
+        this.gl.UNSIGNED_BYTE,
+        frame,
+      );
+      this.gl.drawArrays(this.gl.TRIANGLES, 0, 3);
+    } else if (this.ctx2d) {
+      this.ctx2d.drawImage(frame, 0, 0);
+    }
   }
-  return out;
+
+  public close() {
+    const gl = this.gl;
+    if (gl) {
+      if (this.tex) gl.deleteTexture(this.tex);
+      if (this.buffer) gl.deleteBuffer(this.buffer);
+      if (this.program) gl.deleteProgram(this.program);
+    }
+    this.tex = null;
+    this.buffer = null;
+    this.program = null;
+    this.gl = null;
+    this.ctx2d = null;
+  }
 }
 
 export class BuiltinVideoDecoder {
-  private canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D | null;
+  private presenter: VideoFramePresenter;
   private decoder: VideoDecoder | null = null;
   private codecFamily: "H264" | "HEVC" | "AV1";
   private configured = false;
+  private closed = false;
   private waitingForKey = true;
-  private lastSps: Uint8Array | null = null;
-  private lastPps: Uint8Array | null = null;
   private width: number;
   private height: number;
   public decodedFrames = 0;
   public droppedFrames = 0;
+  private renderedThisWindow = 0;
+  public renderedFps = 0;
+  private lastFpsMark = performance.now();
   private onErrorCb: (msg: string) => void;
   private onRequestIdrCb: () => void;
 
@@ -105,9 +189,10 @@ export class BuiltinVideoDecoder {
     codec: string,
     onError: (msg: string) => void,
     onRequestIdr: () => void,
+    onFrameSize?: (w: number, h: number) => void,
+    private onFirstFrame?: () => void,
   ) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+    this.presenter = new VideoFramePresenter(canvas, onFrameSize);
     this.width = width;
     this.height = height;
     this.codecFamily = codec === "HEVC" ? "HEVC" : codec === "AV1" ? "AV1" : "H264";
@@ -123,13 +208,29 @@ export class BuiltinVideoDecoder {
     }
     this.decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
+        if (this.closed) { frame.close(); return; }
         this.decodedFrames++;
-        if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
-          this.canvas.width = frame.displayWidth;
-          this.canvas.height = frame.displayHeight;
+        try {
+          this.presenter.present(frame);
+        } catch (err) {
+          this.droppedFrames++;
+          this.onErrorCb(String(err));
+          return;
+        } finally {
+          frame.close();
         }
-        this.ctx?.drawImage(frame, 0, 0);
-        frame.close();
+        if (this.onFirstFrame) {
+          this.onFirstFrame();
+          this.onFirstFrame = undefined;
+        }
+        this.renderedThisWindow++;
+        const now = performance.now();
+        const dt = now - this.lastFpsMark;
+        if (dt >= 500) {
+          this.renderedFps = Math.round((this.renderedThisWindow * 1000) / dt);
+          this.renderedThisWindow = 0;
+          this.lastFpsMark = now;
+        }
       },
       error: (err: DOMException) => {
         this.configured = false;
@@ -140,79 +241,30 @@ export class BuiltinVideoDecoder {
     });
   }
 
-  public submit(data: Uint8Array, isKey: boolean, timestampUs: number) {
+  /** Receives pre-built avcC config directly from Rust (only sent when SPS/PPS changes). */
+  public configureAvcc(codec: string, description: Uint8Array) {
     if (!this.decoder || this.decoder.state === "closed") return;
-
-    if (this.codecFamily === "H264") {
-      const nalus = splitAnnexBNalus(data);
-      const sliceNalus: Uint8Array[] = [];
-      let spsUpdated = false;
-
-      for (const n of nalus) {
-        if (n.length === 0) continue;
-        const nalType = n[0] & 0x1f;
-        if (nalType === 7) {
-          this.lastSps = new Uint8Array(n);
-          spsUpdated = true;
-        } else if (nalType === 8) {
-          this.lastPps = new Uint8Array(n);
-          spsUpdated = true;
-        } else if (nalType !== 9) {
-          sliceNalus.push(n);
-        }
-      }
-
-      if ((!this.configured || spsUpdated) && this.lastSps && this.lastPps) {
-        const { codec, description } = buildAvcC(this.lastSps, this.lastPps);
-        try {
-          this.decoder.configure({
-            codec,
-            description,
-            codedWidth: this.width,
-            codedHeight: this.height,
-            optimizeForLatency: true,
-          });
-          this.configured = true;
-          this.waitingForKey = true;
-        } catch (e) {
-          this.onErrorCb(`H.264 configure failed: ${String(e)}`);
-          return;
-        }
-      }
-
-      if (!this.configured || sliceNalus.length === 0) return;
-      if (this.waitingForKey) {
-        if (!isKey) {
-          this.droppedFrames++;
-          return;
-        }
-        this.waitingForKey = false;
-      }
-
-      // Drop non-key frames if decoder queue backs up to keep latency razor-low
-      if (!isKey && this.decoder.decodeQueueSize > 3) {
-        this.droppedFrames++;
-        return;
-      }
-
-      const payload = nalusToAvccPayload(sliceNalus);
-      try {
-        this.decoder.decode(
-          new EncodedVideoChunk({
-            type: isKey ? "key" : "delta",
-            timestamp: timestampUs,
-            data: payload,
-          }),
-        );
-      } catch {
-        this.waitingForKey = true;
-        this.onRequestIdrCb();
-      }
-      return;
+    try {
+      this.decoder.configure({
+        codec,
+        description,
+        codedWidth: this.width,
+        codedHeight: this.height,
+        hardwareAcceleration: "prefer-hardware",
+        optimizeForLatency: true,
+      });
+      this.configured = true;
+      this.waitingForKey = true;
+    } catch (e) {
+      this.onErrorCb(`H.264 configure failed: ${String(e)}`);
     }
+  }
 
-    // HEVC / AV1 in-band Annex-B / OBU direct decode path
-    if (!this.configured) {
+  /** Zero-copy fast path: receives Rust-packed AVCC H.264 or Annex-B HEVC/AV1 directly. */
+  public submit(data: Uint8Array, isKey: boolean, timestampUs: number) {
+    if (!this.decoder || this.decoder.state === "closed" || data.byteLength === 0) return;
+
+    if (this.codecFamily !== "H264" && !this.configured) {
       const codecStr =
         this.codecFamily === "HEVC" ? "hev1.1.6.L153.B0" : "av01.0.08M.08";
       try {
@@ -220,6 +272,7 @@ export class BuiltinVideoDecoder {
           codec: codecStr,
           codedWidth: this.width,
           codedHeight: this.height,
+          hardwareAcceleration: "prefer-hardware",
           optimizeForLatency: true,
         });
         this.configured = true;
@@ -230,6 +283,7 @@ export class BuiltinVideoDecoder {
       }
     }
 
+    if (!this.configured) return;
     if (this.waitingForKey) {
       if (!isKey) {
         this.droppedFrames++;
@@ -237,8 +291,11 @@ export class BuiltinVideoDecoder {
       }
       this.waitingForKey = false;
     }
-    if (!isKey && this.decoder.decodeQueueSize > 3) {
+
+    if (!isKey && this.decoder.decodeQueueSize > 16) {
       this.droppedFrames++;
+      this.waitingForKey = true;
+      this.onRequestIdrCb();
       return;
     }
 
@@ -256,7 +313,11 @@ export class BuiltinVideoDecoder {
     }
   }
 
+  public get decodeQueueSize() { return this.decoder?.decodeQueueSize ?? 0; }
+
   public close() {
+    if (this.closed) return;
+    this.closed = true;
     try {
       if (this.decoder && this.decoder.state !== "closed") {
         this.decoder.close();
@@ -265,6 +326,7 @@ export class BuiltinVideoDecoder {
       // ignore
     }
     this.decoder = null;
+    this.presenter.close();
   }
 }
 

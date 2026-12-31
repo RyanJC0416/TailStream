@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -92,16 +93,16 @@ type hostBridgeSession struct {
 }
 
 type Daemon struct {
-	mu           sync.Mutex
-	stateDir     string
-	hostname     string
-	srv          *tsnet.Server
-	lc           *local.Client
-	started      bool
-	authURL      string
-	tunnel       *tunnelSession
-	hostBridge   *hostBridgeSession
-	authToken    string
+	mu         sync.Mutex
+	stateDir   string
+	hostname   string
+	srv        *tsnet.Server
+	lc         *local.Client
+	started    bool
+	authURL    string
+	tunnel     *tunnelSession
+	hostBridge *hostBridgeSession
+	authToken  string
 }
 
 func newDaemon(stateDir, hostname, token string) *Daemon {
@@ -441,7 +442,8 @@ func (d *Daemon) openClientTunnel(targetIP string) (map[string]any, error) {
 		return nil, fmt.Errorf("built-in tsnet is not running")
 	}
 	if d.tunnel != nil && d.tunnel.targetIP == targetIP && len(d.tunnel.closers) > 0 {
-		errs := append([]string(nil), d.tunnel.errors...)
+		errs := make([]string, 0, len(d.tunnel.errors))
+		errs = append(errs, d.tunnel.errors...)
 		d.mu.Unlock()
 		return map[string]any{
 			"ok":       true,
@@ -456,10 +458,12 @@ func (d *Daemon) openClientTunnel(targetIP string) (map[string]any, error) {
 	sess := &tunnelSession{targetIP: targetIP, cancel: cancel}
 
 	// TCP forwards: 127.0.0.1:<port> -> tsnet.Dial("tcp", targetIP:<port>)
+	criticalBusy := false
 	for _, port := range streamTCPPorts {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			sess.errors = append(sess.errors, fmt.Sprintf("TCP %d: %v", port, err))
+			criticalBusy = true
 			continue
 		}
 		sess.closers = append(sess.closers, ln)
@@ -468,13 +472,26 @@ func (d *Daemon) openClientTunnel(targetIP string) (map[string]any, error) {
 			return srv.Dial(cctx, "tcp", fmt.Sprintf("%s:%d", targetIP, p))
 		})
 	}
+	if criticalBusy {
+		cancel()
+		for _, c := range sess.closers {
+			_ = c.Close()
+		}
+		d.mu.Unlock()
+		return nil, fmt.Errorf("local_port_busy: %s", strings.Join(sess.errors, "; "))
+	}
 
 	// UDP forwards: 127.0.0.1:<port> <-> tsnet.Dial("udp", targetIP:<port>)
 	for _, port := range streamUDPPorts {
 		pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			sess.errors = append(sess.errors, fmt.Sprintf("UDP %d: %v", port, err))
+			criticalBusy = true
 			continue
+		}
+		if uc, ok := pc.(*net.UDPConn); ok {
+			_ = uc.SetReadBuffer(4 * 1024 * 1024)
+			_ = uc.SetWriteBuffer(4 * 1024 * 1024)
 		}
 		sess.closers = append(sess.closers, pc)
 		p := port
@@ -483,8 +500,17 @@ func (d *Daemon) openClientTunnel(targetIP string) (map[string]any, error) {
 		})
 	}
 
+	if criticalBusy {
+		cancel()
+		for _, c := range sess.closers {
+			_ = c.Close()
+		}
+		d.mu.Unlock()
+		return nil, fmt.Errorf("local_port_busy: %s", strings.Join(sess.errors, "; "))
+	}
 	d.tunnel = sess
-	errs := append([]string(nil), sess.errors...)
+	errs := make([]string, 0, len(sess.errors))
+	errs = append(errs, sess.errors...)
 	d.mu.Unlock()
 
 	return map[string]any{
@@ -520,7 +546,8 @@ func (d *Daemon) setHostBridge(enabled bool) (map[string]any, error) {
 		return nil, fmt.Errorf("built-in tsnet is not running")
 	}
 	if d.hostBridge != nil && len(d.hostBridge.closers) > 0 {
-		errs := append([]string(nil), d.hostBridge.errors...)
+		errs := make([]string, 0, len(d.hostBridge.errors))
+		errs = append(errs, d.hostBridge.errors...)
 		d.mu.Unlock()
 		return map[string]any{"ok": true, "enabled": true, "errors": errs}, nil
 	}
@@ -567,7 +594,8 @@ func (d *Daemon) setHostBridge(enabled bool) (map[string]any, error) {
 
 	d.mu.Lock()
 	d.hostBridge = hb
-	errs := append([]string(nil), hb.errors...)
+	errs := make([]string, 0, len(hb.errors))
+	errs = append(errs, hb.errors...)
 	d.mu.Unlock()
 
 	return map[string]any{
@@ -611,12 +639,24 @@ func serveTCPForward(ctx context.Context, ln net.Listener, dialUpstream func(con
 }
 
 type udpPeer struct {
-	upstream net.Conn
-	lastSeen time.Time
+	upstream    net.Conn
+	lastSeenSec atomic.Int64
+}
+
+// Caller must hold the peer-map lock. An old reader must never erase a newer
+// connection that reused the same local address.
+func removeUDPPeer(peers map[string]*udpPeer, key string, expected *udpPeer) bool {
+	if peers[key] != expected {
+		return false
+	}
+	delete(peers, key)
+	return true
 }
 
 func serveUDPForward(ctx context.Context, pc net.PacketConn, dialUpstream func(context.Context) (net.Conn, error)) {
-	var mu sync.Mutex
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.RWMutex
 	peers := make(map[string]*udpPeer)
 
 	go func() {
@@ -633,10 +673,10 @@ func serveUDPForward(ctx context.Context, pc net.PacketConn, dialUpstream func(c
 				mu.Unlock()
 				return
 			case <-ticker.C:
-				now := time.Now()
+				cutoff := time.Now().Add(-60 * time.Second).Unix()
 				mu.Lock()
 				for k, p := range peers {
-					if now.Sub(p.lastSeen) > 60*time.Second {
+					if p.lastSeenSec.Load() < cutoff {
 						_ = p.upstream.Close()
 						delete(peers, k)
 					}
@@ -653,42 +693,54 @@ func serveUDPForward(ctx context.Context, pc net.PacketConn, dialUpstream func(c
 			return
 		}
 		key := srcAddr.String()
-		mu.Lock()
+		nowSec := time.Now().Unix()
+
+		mu.RLock()
 		peer, exists := peers[key]
+		mu.RUnlock()
+
 		if !exists {
-			up, derr := dialUpstream(ctx)
+			dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+			up, derr := dialUpstream(dialCtx)
+			dialCancel()
 			if derr != nil {
-				mu.Unlock()
 				continue
 			}
-			peer = &udpPeer{upstream: up, lastSeen: time.Now()}
+			peer = &udpPeer{upstream: up}
+			peer.lastSeenSec.Store(nowSec)
+			mu.Lock()
+			if ctx.Err() != nil {
+				mu.Unlock()
+				_ = up.Close()
+				return
+			}
 			peers[key] = peer
-			go func(addr net.Addr, conn net.Conn, k string) {
+			mu.Unlock()
+			go func(addr net.Addr, conn net.Conn, k string, p *udpPeer) {
 				rbuf := make([]byte, 65535)
 				for {
 					rn, rerr := conn.Read(rbuf)
 					if rerr != nil {
 						mu.Lock()
-						delete(peers, k)
+						removeUDPPeer(peers, k, p)
 						mu.Unlock()
 						_ = conn.Close()
 						return
 					}
-					mu.Lock()
-					if cur, ok := peers[k]; ok {
-						cur.lastSeen = time.Now()
-					}
-					mu.Unlock()
+					p.lastSeenSec.Store(time.Now().Unix())
 					_, _ = pc.WriteTo(rbuf[:rn], addr)
 				}
-			}(srcAddr, up, key)
+			}(srcAddr, up, key, peer)
 		} else {
-			peer.lastSeen = time.Now()
+			peer.lastSeenSec.Store(nowSec)
 		}
-		upConn := peer.upstream
-		mu.Unlock()
 
-		_, _ = upConn.Write(buf[:n])
+		if _, err := peer.upstream.Write(buf[:n]); err != nil {
+			mu.Lock()
+			removeUDPPeer(peers, key, peer)
+			mu.Unlock()
+			_ = peer.upstream.Close()
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "tailstream"
-version = "2.0.0"
+version = "2.1.0"
 description = "All-in-one cross-platform remote desktop & streaming app (Built-in Tailscale tsnet + Moonlight + Apollo/Sunshine)"
 authors = ["Ryan"]
 edition = "2021"

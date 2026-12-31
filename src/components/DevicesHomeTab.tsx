@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  ChevronDown,
-  ChevronUp,
+  Check,
   Globe,
   KeyRound,
   Laptop,
   Monitor,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   Sliders,
   Trash2,
   Unlink,
@@ -19,6 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { createSelfMobileFilter } from "../deviceFilter";
 import {
   AppConfig,
   BuiltinAppEntry,
@@ -35,10 +37,11 @@ interface Props {
   tsnet: BuiltinTsnetStatus | null;
   config: AppConfig;
   pairedKeys: string[];
+  initialReady: boolean;
   onRefreshAll: () => void;
   onSaveHost: (host: HostProfile) => void;
   onDeleteHost: (hostId: string) => void;
-  onEnterStream: (session: BuiltinStreamSession, hostLabel: string) => void;
+  onEnterStream: (session: BuiltinStreamSession, hostLabel: string, adaptiveResolution: boolean) => void;
   onQuickPing: (ip: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -56,6 +59,8 @@ interface UnifiedDevice {
 
 interface QualityPreset {
   id: string;
+  aspect: "auto" | "16:9" | "16:10";
+  adaptive?: boolean;
   labelZh: string;
   labelEn: string;
   width: number;
@@ -66,10 +71,93 @@ interface QualityPreset {
 }
 
 const PRESETS: QualityPreset[] = [
+  // Ferry-style adaptive window/screen resolution (auto-renegotiates Apollo Virtual Display on resize/fullscreen!)
+  {
+    id: "auto60",
+    aspect: "auto",
+    adaptive: true,
+    labelZh: "✨ 自适应窗口分辨率 (60fps · Ferry 同款)",
+    labelEn: "✨ Adaptive Window Resolution (60fps)",
+    width: 2560,
+    height: 1600,
+    fps: 60,
+    bitrateKbps: 35000,
+    codec: "H264",
+  },
+  {
+    id: "auto120",
+    aspect: "auto",
+    adaptive: true,
+    labelZh: "✨ 自适应窗口高刷 (120fps · Ferry 同款)",
+    labelEn: "✨ Adaptive Window High-FPS (120fps)",
+    width: 2560,
+    height: 1600,
+    fps: 120,
+    bitrateKbps: 55000,
+    codec: "H264",
+  },
+  // 16:9 Standard
+  {
+    id: "1440p60",
+    aspect: "16:9",
+    labelZh: "16:9 · 2K 流畅 (2560×1440 60fps)",
+    labelEn: "16:9 · 1440p Smooth (2560×1440 60fps)",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    bitrateKbps: 35000,
+    codec: "H264",
+  },
+  {
+    id: "1440p120",
+    aspect: "16:9",
+    labelZh: "16:9 · 2K 高刷 (2560×1440 120fps)",
+    labelEn: "16:9 · 1440p High-FPS (2560×1440 120fps)",
+    width: 2560,
+    height: 1440,
+    fps: 120,
+    bitrateKbps: 55000,
+    codec: "H264",
+  },
+  {
+    id: "1080p60",
+    aspect: "16:9",
+    labelZh: "16:9 · 1080p 流畅 (1920×1080 60fps)",
+    labelEn: "16:9 · 1080p Smooth (1920×1080 60fps)",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    bitrateKbps: 20000,
+    codec: "H264",
+  },
+  {
+    id: "1080p120",
+    aspect: "16:9",
+    labelZh: "16:9 · 1080p 高刷 (1920×1080 120fps)",
+    labelEn: "16:9 · 1080p High-FPS (1920×1080 120fps)",
+    width: 1920,
+    height: 1080,
+    fps: 120,
+    bitrateKbps: 35000,
+    codec: "H264",
+  },
+  {
+    id: "4k60",
+    aspect: "16:9",
+    labelZh: "16:9 · 4K 超清 (3840×2160 60fps)",
+    labelEn: "16:9 · 4K Ultra (3840×2160 60fps)",
+    width: 3840,
+    height: 2160,
+    fps: 60,
+    bitrateKbps: 65000,
+    codec: "HEVC",
+  },
+  // 16:10 MacBook
   {
     id: "mbp1610",
-    labelZh: "MacBook 16:10 (2560×1600 60fps)",
-    labelEn: "MacBook 16:10 (2560×1600 60fps)",
+    aspect: "16:10",
+    labelZh: "16:10 · MacBook 2K (2560×1600 60fps)",
+    labelEn: "16:10 · MacBook 2K (2560×1600 60fps)",
     width: 2560,
     height: 1600,
     fps: 60,
@@ -78,8 +166,9 @@ const PRESETS: QualityPreset[] = [
   },
   {
     id: "mbp120",
-    labelZh: "高刷电竞 (2560×1600 120fps)",
-    labelEn: "High-FPS 16:10 (2560×1600 120fps)",
+    aspect: "16:10",
+    labelZh: "16:10 · MacBook 高刷 (2560×1600 120fps)",
+    labelEn: "16:10 · MacBook High-FPS (2560×1600 120fps)",
     width: 2560,
     height: 1600,
     fps: 120,
@@ -87,29 +176,68 @@ const PRESETS: QualityPreset[] = [
     codec: "H264",
   },
   {
-    id: "1080p",
-    labelZh: "流畅办公 (1920×1080 60fps)",
-    labelEn: "Smooth 1080p (1920×1080 60fps)",
+    id: "1200p60",
+    aspect: "16:10",
+    labelZh: "16:10 · 1200p 办公 (1920×1200 60fps)",
+    labelEn: "16:10 · 1200p Office (1920×1200 60fps)",
     width: 1920,
-    height: 1080,
+    height: 1200,
     fps: 60,
     bitrateKbps: 20000,
     codec: "H264",
   },
-  {
-    id: "4k",
-    labelZh: "超清 4K (3840×2160 60fps)",
-    labelEn: "4K Ultra (3840×2160 60fps)",
-    width: 3840,
-    height: 2160,
-    fps: 60,
-    bitrateKbps: 65000,
-    codec: "HEVC",
-  },
 ];
+
+const PRESET_STORAGE_KEY = "tailstream.presetId";
+
+function loadSavedPresetId(): string {
+  try {
+    const saved = localStorage.getItem(PRESET_STORAGE_KEY);
+    if (saved && PRESETS.some((p) => p.id === saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return "auto60";
+}
+
+function computeInitialAdaptiveResolution(): { width: number; height: number } {
+  // Match the stream window's initial 1280×720 (16:9) logical frame, scaled cleanly for Retina, capped at 2560w
+  const scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+  let w = Math.round(1280 * scale);
+  let h = Math.round(720 * scale);
+  if (w > 2560) {
+    h = Math.round((h * 2560) / w);
+    w = 2560;
+  }
+  return {
+    width: Math.max(800, Math.floor(w / 8) * 8),
+    height: Math.max(600, Math.floor(h / 8) * 8),
+  };
+}
 
 function safeHostKey(ip: string): string {
   return ip.trim().replace(/[^a-zA-Z0-9]/g, "_");
+}
+
+const SELECTED_APP_STORAGE_KEY = "tailstream.selectedAppByIp";
+
+function loadSavedSelectedApps(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(SELECTED_APP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function pickDefaultApp(apps: BuiltinAppEntry[]): BuiltinAppEntry | undefined {
+  return (
+    apps.find((a) => a.title.toLowerCase().includes("virtual")) ||
+    apps.find((a) => a.title.toLowerCase().includes("desktop")) ||
+    apps[0]
+  );
 }
 
 export function DevicesHomeTab({
@@ -118,6 +246,7 @@ export function DevicesHomeTab({
   tsnet,
   config,
   pairedKeys,
+  initialReady,
   onRefreshAll,
   onSaveHost,
   onDeleteHost,
@@ -126,14 +255,50 @@ export function DevicesHomeTab({
   onNotify,
 }: Props) {
   const [search, setSearch] = useState("");
-  const [presetId, setPresetId] = useState<string>("mbp1610");
+  const [presetId, setPresetId] = useState<string>(() => loadSavedPresetId());
   const [useBuiltinTsnet, setUseBuiltinTsnet] = useState(true);
   const [hideSelfAndMobile, setHideSelfAndMobile] = useState(true);
-  const [busyIp, setBusyIp] = useState<string | null>(null);
+  const [macPerm, setMacPerm] = useState<{
+    accessibility: boolean;
+    postEvent: boolean;
+    inputMonitoring: boolean;
+  } | null>(null);
 
-  // Expanded app lists per device IP
+  const isMacHost = snapshot?.os === "macos";
+  const macPermMissing = Boolean(macPerm && (!macPerm.accessibility || !macPerm.inputMonitoring));
+
+  useEffect(() => {
+    if (!isMacHost) {
+      setMacPerm(null);
+      return;
+    }
+    const refreshPerm = () => {
+      void api
+        .checkMacosInputPermissions()
+        .then((p) => setMacPerm(p))
+        .catch(() => {});
+    };
+    refreshPerm();
+    window.addEventListener("focus", refreshPerm);
+    return () => window.removeEventListener("focus", refreshPerm);
+  }, [isMacHost]);
+  const [busyIp, setBusyIp] = useState<string | null>(null);
+  const connectingRef = useRef(false);
+  const appFetchRef = useRef<{ ip: string; promise: Promise<BuiltinAppEntry[]> } | null>(null);
+
+  // Connection modes (apps) & user's selected mode per device IP
   const [appsByIp, setAppsByIp] = useState<Record<string, BuiltinAppEntry[]>>({});
-  const [expandedIp, setExpandedIp] = useState<string | null>(null);
+  const [loadingAppsIp, setLoadingAppsIp] = useState<string | null>(null);
+  const [selectedAppIdByIp, setSelectedAppIdByIp] = useState<Record<string, number>>(() =>
+    loadSavedSelectedApps(),
+  );
+  const autoFetchedIpsRef = useRef<Set<string>>(new Set());
+
+  // Inline Apollo 403 permission rescue panel
+  const [permBlockedIp, setPermBlockedIp] = useState<string | null>(null);
+  const [permUser, setPermUser] = useState("admin");
+  const [permPass, setPermPass] = useState("");
+  const [permBusy, setPermBusy] = useState(false);
 
   // In-App Pairing Modal
   const [pairTarget, setPairTarget] = useState<UnifiedDevice | null>(null);
@@ -171,35 +336,18 @@ export function DevicesHomeTab({
     const map = new Map<string, UnifiedDevice>();
     const pairedSet = new Set(pairedKeys);
 
-    const selfIps = new Set(
-      [tsnet?.selfIp, snapshot?.tailscale.selfIp]
-        .filter((x): x is string => Boolean(x && x.trim()))
-        .map((x) => x.trim()),
+    if (!initialReady) return [];
+    const shouldHidePeer = createSelfMobileFilter(
+      [snapshot?.hostname, ...(snapshot?.localHostNames ?? []), snapshot?.tailscale.selfHostName, snapshot?.tailscale.selfDnsName, tsnet?.hostName],
+      [tsnet?.selfIp, snapshot?.tailscale.selfIp, ...(snapshot?.tailscale.localInterfaceIps ?? [])],
+      snapshot?.os || "",
     );
-    const selfNames = new Set(
-      [snapshot?.hostname, snapshot?.tailscale.selfHostName, tsnet?.hostName]
-        .filter((x): x is string => Boolean(x && x.trim()))
-        .map((x) => x.trim().toLowerCase().replace(/\.local$/, "")),
-    );
-    const curOs = (snapshot?.os || "").toLowerCase();
+    const peerDevices = [...(tsnet?.peers ?? []), ...(snapshot?.tailscale.peers ?? [])];
+    const hiddenIps = new Set(hideSelfAndMobile ? peerDevices.filter(shouldHidePeer).map((p) => p.ip) : []);
 
-    const shouldHidePeer = (ip: string, hostName: string, os: string): boolean => {
-      if (!hideSelfAndMobile) return false;
-      if (selfIps.has(ip.trim())) return true;
-      const peerOs = os.toLowerCase();
-      if (peerOs === "ios" || peerOs === "android") return true;
-      const norm = hostName.trim().toLowerCase().replace(/\.local$/, "");
-      const stripped = norm.replace(/^(ferry-|tailstream-)/, "");
-      if (selfNames.has(norm) || (stripped && selfNames.has(stripped))) {
-        if (!curOs || !peerOs || peerOs.includes(curOs) || curOs.includes(peerOs)) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    // 1. Saved manual hosts (always shown)
+    // 1. Saved hosts are retained in config, but obey the same display filter.
     for (const h of config.hosts) {
+      if (hideSelfAndMobile && (hiddenIps.has(h.ip) || shouldHidePeer({ ip: h.ip, hostName: h.name, os: h.os }))) continue;
       map.set(h.ip, {
         key: h.id,
         name: h.name,
@@ -215,7 +363,7 @@ export function DevicesHomeTab({
     // 2. Built-in tsnet peers (primary)
     for (const p of tsnet?.peers ?? []) {
       const existing = map.get(p.ip);
-      if (!existing && shouldHidePeer(p.ip, p.hostName, p.os || "")) continue;
+      if (hideSelfAndMobile && hiddenIps.has(p.ip)) continue;
       map.set(p.ip, {
         key: existing?.key || `ts-${p.id}`,
         name: existing?.name || p.hostName,
@@ -231,7 +379,7 @@ export function DevicesHomeTab({
     // 3. System Tailscale peers fallback
     for (const p of snapshot?.tailscale.peers ?? []) {
       if (map.has(p.ip)) continue;
-      if (shouldHidePeer(p.ip, p.hostName, p.os || "")) continue;
+      if (hideSelfAndMobile && hiddenIps.has(p.ip)) continue;
       map.set(p.ip, {
         key: `sys-${p.id}`,
         name: p.hostName,
@@ -264,7 +412,11 @@ export function DevicesHomeTab({
     snapshot?.tailscale.peers,
     snapshot?.tailscale.selfIp,
     snapshot?.tailscale.selfHostName,
+    snapshot?.tailscale.selfDnsName,
+    snapshot?.tailscale.localInterfaceIps,
+    snapshot?.localHostNames,
     snapshot?.hostname,
+    initialReady,
     snapshot?.os,
     pairedKeys,
     search,
@@ -272,6 +424,47 @@ export function DevicesHomeTab({
   ]);
 
   const currentPreset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0];
+
+  const selectAppForDevice = (ip: string, appId: number) => {
+    setSelectedAppIdByIp((prev) => {
+      const next = { ...prev, [ip]: appId };
+      try {
+        localStorage.setItem(SELECTED_APP_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  // Only one app-list request may use the shared tunnel at a time.
+  // A user clicking Connect reuses a pending same-host query rather than querying twice.
+  const fetchDeviceApps = async (ip: string, includeCovers = true): Promise<BuiltinAppEntry[]> => {
+    while (appFetchRef.current) {
+      const pending = appFetchRef.current;
+      if (pending.ip === ip) return pending.promise;
+      await pending.promise.catch(() => []);
+    }
+    const promise = api.builtinListApps(ip, useBuiltinTsnet && tsnetOnline, includeCovers);
+    appFetchRef.current = { ip, promise };
+    try {
+      return await promise;
+    } finally {
+      if (appFetchRef.current?.promise === promise) appFetchRef.current = null;
+    }
+  };
+
+  // Load one device per refresh; do not start background host requests while connecting.
+  useEffect(() => {
+    const canRoute = tsnetOnline || Boolean(snapshot?.tailscale.online);
+    if (!canRoute || connectingRef.current || appFetchRef.current || pairingBusy || permBusy) return;
+    const dev = devices.find((d) => d.paired && d.online && !autoFetchedIpsRef.current.has(d.ip));
+    if (!dev) return;
+    autoFetchedIpsRef.current.add(dev.ip);
+    void fetchDeviceApps(dev.ip)
+      .then((apps) => setAppsByIp((prev) => ({ ...prev, [dev.ip]: apps })))
+      .catch(() => autoFetchedIpsRef.current.delete(dev.ip));
+  }, [devices, tsnetOnline, useBuiltinTsnet, snapshot?.tailscale.online, pairingBusy, permBusy]);
 
   const handleTsnetLoginWindow = async () => {
     setTsBusy(true);
@@ -303,61 +496,97 @@ export function DevicesHomeTab({
   };
 
   const handleLoadApps = async (dev: UnifiedDevice) => {
-    setBusyIp(dev.ip);
+    setLoadingAppsIp(dev.ip);
     try {
-      const apps = await api.builtinListApps(dev.ip, useBuiltinTsnet && tsnetOnline);
+      const apps = await fetchDeviceApps(dev.ip);
       setAppsByIp((prev) => ({ ...prev, [dev.ip]: apps }));
-      setExpandedIp(dev.ip);
       if (apps.length === 0) {
-        onNotify(lang === "zh" ? "该主机暂未配置可串流应用" : "No apps found on host", true);
+        onNotify(lang === "zh" ? "该主机暂未配置可串流模式" : "No apps found on host", true);
       }
       return apps;
     } catch (e) {
       onNotify(String(e), true);
       return [];
     } finally {
-      setBusyIp(null);
+      setLoadingAppsIp(null);
     }
   };
 
-  const handleConnectApp = async (dev: UnifiedDevice, app?: BuiltinAppEntry) => {
+  const handleConnectApp = async (dev: UnifiedDevice, explicitApp?: BuiltinAppEntry) => {
+    if (connectingRef.current) return;
+    connectingRef.current = true;
     setBusyIp(dev.ip);
     try {
-      let targetApp = app;
+      let targetApp = explicitApp;
       if (!targetApp) {
         let apps = appsByIp[dev.ip];
         if (!apps || apps.length === 0) {
-          apps = await api.builtinListApps(dev.ip, useBuiltinTsnet && tsnetOnline);
+          apps = await fetchDeviceApps(dev.ip, false);
           setAppsByIp((prev) => ({ ...prev, [dev.ip]: apps }));
         }
-        // Prefer Apollo's Virtual Display -> Desktop -> first app!
+        const savedId = selectedAppIdByIp[dev.ip];
         targetApp =
-          apps.find((a) => a.title.toLowerCase().includes("virtual")) ||
-          apps.find((a) => a.title.toLowerCase().includes("desktop")) ||
-          apps[0];
+          (savedId !== undefined ? apps.find((a) => a.id === savedId) : undefined) ||
+          pickDefaultApp(apps);
         if (!targetApp) {
           throw new Error(
-            lang === "zh" ? "未在主机端找到可串流的应用" : "No streamable app found on host",
+            lang === "zh" ? "未在主机端找到可串流的模式" : "No streamable app found on host",
           );
         }
       }
+
+      const adaptiveDims = currentPreset.adaptive
+        ? computeInitialAdaptiveResolution()
+        : { width: currentPreset.width, height: currentPreset.height };
 
       const session = await api.builtinStartStream({
         targetIp: dev.ip,
         appId: targetApp.id,
         appTitle: targetApp.title,
-        width: currentPreset.width,
-        height: currentPreset.height,
+        width: adaptiveDims.width,
+        height: adaptiveDims.height,
         fps: currentPreset.fps,
         bitrateKbps: currentPreset.bitrateKbps,
         codec: currentPreset.codec,
         useTsnet: useBuiltinTsnet && tsnetOnline,
       });
-      onEnterStream(session, dev.name);
+      setPermBlockedIp(null);
+      onEnterStream(session, dev.name, Boolean(currentPreset.adaptive));
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("APOLLO_403") || (msg.includes("403") && msg.toLowerCase().includes("permission"))) {
+        setPermBlockedIp(dev.ip);
+        onNotify(msg.replace(/^APOLLO_403:\s*/, ""), true);
+      } else {
+        onNotify(msg, true);
+      }
+    } finally {
+      connectingRef.current = false;
+      setBusyIp(null);
+    }
+  };
+
+  const handleGrantApolloPermissions = async (dev: UnifiedDevice) => {
+    if (!permPass) return;
+    setPermBusy(true);
+    try {
+      const res = await api.grantApolloPermissions({
+        targetIp: dev.ip,
+        useTsnet: useBuiltinTsnet && tsnetOnline,
+        apiPort: 47990,
+        apiUsername: permUser.trim() || "admin",
+        apiPassword: permPass,
+      });
+      onNotify(res.message, !res.ok);
+      if (res.ok) {
+        setPermBlockedIp(null);
+        setPermPass("");
+        await handleConnectApp(dev);
+      }
     } catch (e) {
       onNotify(String(e), true);
     } finally {
-      setBusyIp(null);
+      setPermBusy(false);
     }
   };
 
@@ -391,6 +620,13 @@ export function DevicesHomeTab({
   const handleUnpair = async (dev: UnifiedDevice) => {
     try {
       const res = await api.builtinUnpairLocal(dev.ip);
+      autoFetchedIpsRef.current.delete(dev.ip);
+      setAppsByIp((prev) => {
+        const next = { ...prev };
+        delete next[dev.ip];
+        return next;
+      });
+      if (permBlockedIp === dev.ip) setPermBlockedIp(null);
       onNotify(res.message);
       onRefreshAll();
     } catch (e) {
@@ -426,7 +662,7 @@ export function DevicesHomeTab({
   return (
     <div>
       {/* Built-in Tailscale Mesh Banner (Zero External Tailscale!) */}
-      {!tsnetOnline && (
+      {initialReady && !tsnetOnline && tsnet?.backendState !== "Starting" && (
         <div className="hero-host-card" style={{ marginBottom: 18 }}>
           <div>
             <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>
@@ -512,16 +748,40 @@ export function DevicesHomeTab({
 
           <select
             className="select"
-            style={{ width: 255 }}
+            style={{ width: 290 }}
             value={presetId}
-            onChange={(e) => setPresetId(e.target.value)}
-            title={lang === "zh" ? "默认串流画质" : "Default Stream Quality"}
+            onChange={(e) => {
+              const v = e.target.value;
+              setPresetId(v);
+              try {
+                localStorage.setItem(PRESET_STORAGE_KEY, v);
+              } catch {
+                // ignore
+              }
+            }}
+            title={lang === "zh" ? "默认串流画质与比例" : "Default Stream Resolution & Aspect"}
           >
-            {PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {lang === "zh" ? p.labelZh : p.labelEn}
-              </option>
-            ))}
+            <optgroup label={lang === "zh" ? "自适应窗口分辨率（推荐）" : "Adaptive Window Size"}>
+              {PRESETS.filter((p) => p.aspect === "auto").map((p) => (
+                <option key={p.id} value={p.id}>
+                  {lang === "zh" ? p.labelZh : p.labelEn}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label={lang === "zh" ? "16:9 标准宽屏" : "16:9 Standard"}>
+              {PRESETS.filter((p) => p.aspect === "16:9").map((p) => (
+                <option key={p.id} value={p.id}>
+                  {lang === "zh" ? p.labelZh : p.labelEn}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label={lang === "zh" ? "16:10 MacBook 比例" : "16:10 MacBook"}>
+              {PRESETS.filter((p) => p.aspect === "16:10").map((p) => (
+                <option key={p.id} value={p.id}>
+                  {lang === "zh" ? p.labelZh : p.labelEn}
+                </option>
+              ))}
+            </optgroup>
           </select>
 
           <button className="btn btn-primary" onClick={() => setShowAdd(true)}>
@@ -531,8 +791,7 @@ export function DevicesHomeTab({
         </div>
       </div>
 
-      {/* Built-in Routing Toggle Strip */}
-      {tsnetOnline && (
+      {/* The controls exist from the first paint, even while discovery runs. */}
         <div
           className="btn-row"
           style={{
@@ -540,18 +799,20 @@ export function DevicesHomeTab({
             justifyContent: "space-between",
             padding: "8px 12px",
             borderRadius: 10,
-            background: "rgba(34, 197, 94, 0.08)",
-            border: "1px solid rgba(34, 197, 94, 0.22)",
+            background: tsnetOnline ? "rgba(34, 197, 94, 0.08)" : "rgba(100, 116, 139, 0.10)",
+            border: tsnetOnline ? "1px solid rgba(34, 197, 94, 0.22)" : "1px solid rgba(100, 116, 139, 0.24)",
           }}
         >
           <div className="btn-row" style={{ gap: 10 }}>
-            <span className="mesh-dot ok" />
+            <span className={`mesh-dot ${tsnetOnline ? "ok" : "warn"}`} />
             <span style={{ fontSize: 12.5 }}>
-              <strong>{lang === "zh" ? "内置 Tailscale 已上线" : "Built-in Tailscale Online"}</strong>
-              {" · "}
-              <span className="mono">{tsnet.selfIp}</span>
-              {" · "}
-              {tsnet.peers.length} {lang === "zh" ? "台同网设备" : "peers"}
+              <strong>{tsnetOnline
+                ? (lang === "zh" ? "内置 Tailscale 已上线" : "Built-in Tailscale Online")
+                : (!initialReady || tsnet?.backendState === "Starting")
+                  ? (lang === "zh" ? "正在初始化设备..." : "Initializing devices...")
+                  : (lang === "zh" ? "内置 Tailscale 未上线" : "Built-in Tailscale Offline")}</strong>
+              {tsnetOnline && <>{" · "}<span className="mono">{tsnet?.selfIp}</span></>}
+              {initialReady && <>{" · "}{lang === "zh" ? `显示 ${devices.length} 台设备` : `${devices.length} visible devices`}</>}
             </span>
           </div>
           <div className="btn-row" style={{ gap: 14 }}>
@@ -567,16 +828,72 @@ export function DevicesHomeTab({
               <input
                 type="checkbox"
                 checked={useBuiltinTsnet}
+                disabled={!tsnetOnline}
                 onChange={(e) => setUseBuiltinTsnet(e.target.checked)}
               />
               {lang === "zh" ? "串流走内置 tsnet 隧道（推荐）" : "Route streams via built-in tsnet"}
             </label>
           </div>
         </div>
+
+      {/* macOS Accessibility / Input Monitoring 1-click native prompt strip */}
+      {isMacHost && macPermMissing && (
+        <div
+          className="btn-row"
+          style={{
+            marginBottom: 14,
+            justifyContent: "space-between",
+            padding: "8px 12px",
+            borderRadius: 10,
+            background: "rgba(245, 158, 11, 0.1)",
+            border: "1px solid rgba(245, 158, 11, 0.34)",
+          }}
+        >
+          <div className="btn-row" style={{ gap: 8 }}>
+            <ShieldAlert size={15} color="#fbbf24" />
+            <span style={{ fontSize: 12.5, color: "#fde68a" }}>
+              {lang === "zh"
+                ? macPerm && macPerm.accessibility && !macPerm.inputMonitoring
+                  ? `已授权「辅助功能」，还需开启「输入监控」才能拦截截屏 / Snipaste（ax=${macPerm.accessibility ? "✓" : "✗"} post=${macPerm.postEvent ? "✓" : "✗"} listen=${macPerm.inputMonitoring ? "✓" : "✗"}）`
+                  : `游戏模式拦截截屏 / Snipaste / Spotlight 需授权 macOS「辅助功能 + 输入监控」（ax=${macPerm?.accessibility ? "✓" : "✗"} post=${macPerm?.postEvent ? "✓" : "✗"} listen=${macPerm?.inputMonitoring ? "✓" : "✗"}）`
+                : "Game Mode full key capture needs macOS Accessibility + Input Monitoring"}
+            </span>
+          </div>
+          <button
+            className="btn btn-sm"
+            style={{
+              background: "rgba(245, 158, 11, 0.22)",
+              borderColor: "rgba(245, 158, 11, 0.5)",
+              color: "#fef3c7",
+              flexShrink: 0,
+            }}
+            onClick={async () => {
+              try {
+                const res = await api.openAccessibilitySettings();
+                onNotify(res.message);
+                const p = await api.checkMacosInputPermissions();
+                setMacPerm(p);
+              } catch (e) {
+                onNotify(String(e), true);
+              }
+            }}
+          >
+            {lang === "zh"
+              ? macPerm && macPerm.accessibility && !macPerm.inputMonitoring
+                ? "打开「输入监控」授权"
+                : "一键向系统申请权限"
+              : "Request Permission"}
+          </button>
+        </div>
       )}
 
       {/* Device Cards Wall */}
-      {devices.length === 0 ? (
+      {!initialReady ? (
+        <div className="card" style={{ padding: 36, alignItems: "center", textAlign: "center" }}>
+          <RefreshCw size={24} color="#38bdf8" />
+          <div>{lang === "zh" ? "正在加载设备并识别本机..." : "Loading devices and identifying this computer..."}</div>
+        </div>
+      ) : devices.length === 0 ? (
         <div className="card" style={{ padding: 36, alignItems: "center", textAlign: "center" }}>
           <Monitor size={36} color="#38bdf8" />
           <div style={{ fontSize: 16, fontWeight: 600 }}>
@@ -594,8 +911,12 @@ export function DevicesHomeTab({
             const isWin = dev.os.toLowerCase().includes("win");
             const isMac = dev.os.toLowerCase().includes("mac") || dev.os.toLowerCase().includes("darwin");
             const apps = appsByIp[dev.ip] || [];
-            const expanded = expandedIp === dev.ip;
+            const selectedApp =
+              (selectedAppIdByIp[dev.ip] !== undefined
+                ? apps.find((a) => a.id === selectedAppIdByIp[dev.ip])
+                : undefined) || pickDefaultApp(apps);
             const busy = busyIp === dev.ip;
+            const loadingModes = loadingAppsIp === dev.ip;
 
             return (
               <div key={dev.ip} className={`device-card ${dev.online ? "online" : ""}`}>
@@ -636,37 +957,101 @@ export function DevicesHomeTab({
                   <span>{dev.via}</span>
                 </div>
 
+                {/* Selectable Connection Mode Picker (Radio Cards — Click to Choose, Not Launch) */}
+                {dev.paired && (
+                  <div className="mode-picker-section">
+                    <div className="mode-picker-header">
+                      <span className="mode-picker-label">
+                        {lang === "zh" ? "选择连接方式" : "Connection Mode"}
+                        {selectedApp ? (
+                          <strong style={{ color: "#e2e8f0", marginLeft: 6 }}>
+                            {selectedApp.title}
+                          </strong>
+                        ) : null}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        disabled={loadingModes || busy}
+                        onClick={() => void handleLoadApps(dev)}
+                        title={lang === "zh" ? "刷新主机可用模式" : "Refresh host modes"}
+                      >
+                        <RefreshCw size={12} />
+                        {loadingModes
+                          ? lang === "zh"
+                            ? "读取中..."
+                            : "Loading..."
+                          : apps.length === 0
+                            ? lang === "zh"
+                              ? "读取模式"
+                              : "Load Modes"
+                            : lang === "zh"
+                              ? "刷新"
+                              : "Refresh"}
+                      </button>
+                    </div>
+
+                    {apps.length > 0 && (
+                      <div className="mode-option-grid" role="radiogroup">
+                        {apps.map((app) => {
+                          const isSelected = selectedApp?.id === app.id;
+                          return (
+                            <button
+                              key={app.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              className={`mode-option ${isSelected ? "selected" : ""}`}
+                              disabled={busy}
+                              onClick={() => selectAppForDevice(dev.ip, app.id)}
+                            >
+                              {isSelected && (
+                                <span className="mode-option-check" aria-hidden="true">
+                                  <Check size={11} strokeWidth={3} />
+                                </span>
+                              )}
+                              <div className="mode-option-thumb">
+                                {app.coverDataUrl ? (
+                                  <img
+                                    className="mode-option-cover"
+                                    src={app.coverDataUrl}
+                                    alt=""
+                                  />
+                                ) : (
+                                  <Monitor size={24} color="#38bdf8" />
+                                )}
+                              </div>
+                              <span className="mode-option-title">{app.title}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Primary Action Row */}
                 <div className="btn-row">
                   {dev.paired ? (
-                    <>
-                      <button
-                        className="btn btn-primary"
-                        style={{ flex: 1 }}
-                        disabled={busy}
-                        onClick={() => handleConnectApp(dev)}
-                      >
-                        <Play size={15} />
-                        {busy
+                    <button
+                      className="btn btn-primary"
+                      style={{ flex: 1 }}
+                      disabled={busyIp !== null}
+                      onClick={() => handleConnectApp(dev, selectedApp)}
+                    >
+                      <Play size={15} />
+                      {busy
+                        ? lang === "zh"
+                          ? "正在连接..."
+                          : "Connecting..."
+                        : selectedApp
                           ? lang === "zh"
-                            ? "正在连接..."
-                            : "Connecting..."
+                            ? `连接远程桌面 · ${selectedApp.title}`
+                            : `Connect · ${selectedApp.title}`
                           : lang === "zh"
                             ? "连接远程桌面"
                             : "Connect Desktop"}
-                      </button>
-                      <button
-                        className="btn btn-sm"
-                        disabled={busy}
-                        onClick={() =>
-                          expanded ? setExpandedIp(null) : void handleLoadApps(dev)
-                        }
-                        title={lang === "zh" ? "查看所有应用" : "Browse Apps"}
-                      >
-                        {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                        {lang === "zh" ? "应用" : "Apps"}
-                      </button>
-                    </>
+                    </button>
                   ) : (
                     <button
                       className="btn btn-primary"
@@ -710,29 +1095,60 @@ export function DevicesHomeTab({
                   )}
                 </div>
 
-                {/* Expandable Host Apps Tiles with Real Cover Art */}
-                {expanded && apps.length > 0 && (
-                  <div className="app-tile-grid">
-                    {apps.map((app) => (
+                {/* Inline Apollo 403 Permission Rescue Panel */}
+                {permBlockedIp === dev.ip && (
+                  <div className="perm-rescue-box">
+                    <div className="perm-rescue-head">
+                      <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                        <ShieldAlert size={15} color="#f59e0b" />
+                        {lang === "zh"
+                          ? "Apollo 未开放本设备「启动与键鼠」权限 (403)"
+                          : "Apollo Permission Denied (403)"}
+                      </span>
                       <button
-                        key={app.id}
-                        className="app-tile"
-                        disabled={busy}
-                        onClick={() => handleConnectApp(dev, app)}
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => setPermBlockedIp(null)}
                       >
-                        {app.coverDataUrl ? (
-                          <img className="app-tile-cover" src={app.coverDataUrl} alt={app.title} />
-                        ) : (
-                          <div
-                            className="app-tile-cover"
-                            style={{ display: "grid", placeItems: "center" }}
-                          >
-                            <Monitor size={24} color="#38bdf8" />
-                          </div>
-                        )}
-                        <strong style={{ fontSize: 12.5 }}>{app.title}</strong>
+                        <X size={13} />
                       </button>
-                    ))}
+                    </div>
+                    <p className="perm-rescue-desc">
+                      {lang === "zh"
+                        ? "Apollo 对新配对设备默认只开「查看列表」。请在 Windows 打开 Apollo 后台 → PIN → 设备管理 → 编辑本设备，勾选全部权限（Launch Apps + 鼠标 + 键盘）保存；若已开放远程管理接口，也可直接填主机密码一键授权："
+                        : "Apollo disables Launch Apps & input by default for new clients. Grant permissions in Apollo Web UI (PIN → Device Management → Edit), or enter host credentials below:"}
+                    </p>
+                    <div className="btn-row" style={{ gap: 6 }}>
+                      <input
+                        className="input"
+                        style={{ flex: "0 0 96px", padding: "6px 8px", fontSize: 12 }}
+                        placeholder="admin"
+                        value={permUser}
+                        onChange={(e) => setPermUser(e.target.value)}
+                      />
+                      <input
+                        className="input"
+                        type="password"
+                        style={{ flex: 1, minWidth: 110, padding: "6px 8px", fontSize: 12 }}
+                        placeholder={lang === "zh" ? "Windows 主机 Apollo 密码" : "Host Apollo password"}
+                        value={permPass}
+                        onChange={(e) => setPermPass(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={permBusy || !permPass}
+                        onClick={() => void handleGrantApolloPermissions(dev)}
+                      >
+                        {permBusy
+                          ? lang === "zh"
+                            ? "授权中..."
+                            : "Granting..."
+                          : lang === "zh"
+                            ? "一键授权并连接"
+                            : "Grant & Connect"}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -803,8 +1219,8 @@ export function DevicesHomeTab({
             ) : (
               <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
                 {lang === "zh"
-                  ? "点击下方按钮生成 4 位配对码，然后在对方电脑的 TailStream「本机被控」页面输入这 4 位数字点同意即可（无需打开浏览器）。"
-                  : "Generate a 4-digit PIN below, then approve it inside TailStream Host Mode on the target PC."}
+                  ? "点击下方按钮生成 4 位配对码，在对方电脑的 TailStream「本机被控」输入点同意即可（会自动开启 Apollo 全部控制权限）；如在 Apollo 网页后台手动输码，请在 PIN → 设备管理 中编辑该设备勾选 Launch Apps 与鼠标/键盘权限。"
+                  : "Generate a 4-digit PIN below, then approve it inside TailStream Host Mode (auto-grants Apollo permissions). If approved manually in Apollo Web UI, also enable Launch Apps & input permissions."}
               </p>
             )}
 

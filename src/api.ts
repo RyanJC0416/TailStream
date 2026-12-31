@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   ActionResult,
+  ActiveStreamWindowInfo,
   AppConfig,
   AppRole,
   AutoPairResult,
@@ -14,9 +15,12 @@ import {
   DeployRequest,
   DeployStepEvent,
   DeploySummary,
+  EscHoldEvent,
   HostConsoleSnapshot,
   HostEngine,
   HostProfile,
+  MacInputPermissions,
+  MouseLockResult,
   PairPinEvent,
   PingResult,
   PortProbeResult,
@@ -57,11 +61,41 @@ export const api = {
     apiPassword?: string;
     clientName?: string;
   }) => invoke<BuiltinPairResult>("builtin_pair_host", params),
-  builtinListApps: (targetIp: string, useTsnet: boolean) =>
-    invoke<BuiltinAppEntry[]>("builtin_list_apps", { targetIp, useTsnet }),
+  builtinListApps: (targetIp: string, useTsnet: boolean, includeCovers = true) =>
+    invoke<BuiltinAppEntry[]>("builtin_list_apps", { targetIp, useTsnet, includeCovers }),
+  grantApolloPermissions: (params: {
+    targetIp: string;
+    useTsnet: boolean;
+    apiPort?: number;
+    apiUsername: string;
+    apiPassword: string;
+  }) => invoke<ActionResult>("grant_apollo_permissions", params),
   builtinStartStream: (request: BuiltinStreamStartRequest) =>
     invoke<BuiltinStreamSession>("builtin_start_stream", { request }),
-  builtinStopStream: () => invoke<void>("builtin_stop_stream"),
+  builtinResizeStream: (width: number, height: number) =>
+    invoke<BuiltinStreamSession>("builtin_resize_stream", { width, height }),
+  builtinSetSwapCmd: (swap: boolean) =>
+    invoke<void>("builtin_set_swap_cmd", { swap }),
+  builtinRecordViewerMetrics: (metrics: { sessionId: number; firstFrameMs?: number; renderedFps: number; decodedFrames: number; droppedFrames: number; decodeQueue: number }) =>
+    invoke<void>("builtin_record_viewer_metrics", metrics),
+  builtinStopStream: (quitRemoteApp = true) =>
+    invoke<void>("builtin_stop_stream", { quitRemoteApp }),
+  builtinOpenStreamWindow: (params: {
+    session: BuiltinStreamSession;
+    hostLabel: string;
+    lang: string;
+    isMacClient: boolean;
+    adaptiveResolution?: boolean;
+  }) => invoke<void>("builtin_open_stream_window", params),
+  builtinGetActiveStream: () =>
+    invoke<ActiveStreamWindowInfo | null>("builtin_get_active_stream"),
+  builtinFocusStreamWindow: () => invoke<boolean>("builtin_focus_stream_window"),
+  builtinToggleStreamFullscreen: () => invoke<boolean>("builtin_toggle_stream_fullscreen"),
+  builtinSetMouseLock: (locked: boolean) =>
+    invoke<MouseLockResult>("builtin_set_mouse_lock", { locked }),
+  checkMacosInputPermissions: () =>
+    invoke<MacInputPermissions>("check_macos_input_permissions"),
+  openAccessibilitySettings: () => invoke<ActionResult>("open_accessibility_settings"),
 
   // Host setup & tuning
   runOneClickDeploy: (request: DeployRequest) =>
@@ -183,4 +217,14 @@ export const api = {
     listen<DeployStepEvent>("deploy-step", (e) => cb(e.payload)),
   onPairPin: (cb: (ev: PairPinEvent) => void): Promise<UnlistenFn> =>
     listen<PairPinEvent>("pair-pin", (e) => cb(e.payload)),
+  onStreamMouseLock: (cb: (locked: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("stream-mouse-lock", (e) => cb(e.payload)),
+  onStreamEscHold: (cb: (ev: EscHoldEvent) => void): Promise<UnlistenFn> =>
+    listen<EscHoldEvent>("stream-esc-hold", (e) => cb(e.payload)),
+  onStreamSessionEnded: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("stream-session-ended", () => cb()),
+  onStreamWindowMeta: (cb: (meta: ActiveStreamWindowInfo | null) => void): Promise<UnlistenFn> =>
+    listen<ActiveStreamWindowInfo | null>("stream-window-meta", (event) => cb(event.payload)),
+  onStreamCloseRequested: (cb: () => void): Promise<UnlistenFn> =>
+    listen<boolean>("stream-close-requested", () => cb()),
 };

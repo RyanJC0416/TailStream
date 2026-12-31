@@ -32,6 +32,7 @@ export interface TailscaleInfo {
   selfIp: string | null;
   selfHostName: string | null;
   selfDnsName: string | null;
+  localInterfaceIps?: string[];
   online: boolean;
   hasSystem100Route: boolean;
   ferryDetected: boolean;
@@ -89,6 +90,14 @@ export interface BuiltinStreamSession {
   audioSampleRate: number;
   audioChannels: number;
   routedViaTsnet: boolean;
+  sessionId?: number;
+  connectTimings?: {
+    previousCleanupMs: number;
+    routeMs: number;
+    serverInfoMs: number;
+    handshakeMs: number;
+    totalMs: number;
+  };
 }
 
 export interface BuiltinPairResult {
@@ -137,6 +146,7 @@ export interface SystemSnapshot {
   os: string;
   arch: string;
   hostname: string;
+  localHostNames?: string[];
   timestamp: string;
   tailscale: TailscaleInfo;
   moonlight: SoftwareStatus;
@@ -282,4 +292,32 @@ export interface AutoPairResult {
   message: string;
   moonlightOutput: string;
   apiResponse: string;
+}
+
+export interface ActiveStreamWindowInfo {
+  session: BuiltinStreamSession;
+  hostLabel: string;
+  lang: Language;
+  isMacClient: boolean;
+  adaptiveResolution?: boolean;
+}
+
+export interface EscHoldEvent {
+  holding: boolean;
+  elapsedMs: number;
+  targetMs: number;
+}
+
+export interface MouseLockResult {
+  locked: boolean;
+  sysKeysCaptured: boolean;
+  accessibilityNeeded: boolean;
+  tapMode?: string;
+  permDetail?: string;
+}
+
+export interface MacInputPermissions {
+  accessibility: boolean;
+  postEvent: boolean;
+  inputMonitoring: boolean;
 }

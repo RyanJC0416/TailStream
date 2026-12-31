@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSInputMonitoringUsageDescription</key>
+  <string>用于在游戏模式下独占键盘并拦截 macOS 系统与三方截屏热键（如 Snipaste、微信、系统截屏），全部按键仅发往远程电脑。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>用于发现和直连局域网及内置 Tailscale 同网内的远程电脑。</string>
+</dict>
+</plist>

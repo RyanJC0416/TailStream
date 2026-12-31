@@ -46,12 +46,13 @@ pub struct BuiltinTsnetStatus {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct TunnelOpenResult {
     pub ok: bool,
     pub local_ip: String,
     pub target_ip: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub errors: Vec<String>,
 }
 
@@ -75,6 +76,7 @@ pub struct TsnetManager {
 impl TsnetManager {
     pub fn new() -> Self {
         let http = Client::builder()
+            .no_proxy() // Only authenticated loopback requests.
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -124,7 +126,7 @@ impl TsnetManager {
     async fn ensure_running(&self, app: &AppHandle) -> Result<(String, String), String> {
         let mut guard = self.inner.lock().await;
         if let Some(running) = guard.as_mut() {
-            if running.child.try_wait().ok().flatten().is_none() {
+            if matches!(running.child.try_wait(), Ok(None)) {
                 return Ok((running.api_base.clone(), running.token.clone()));
             }
             *guard = None;
@@ -149,6 +151,7 @@ impl TsnetManager {
         );
 
         let mut cmd = Command::new(&bin);
+        cmd.kill_on_drop(true);
         cmd.env_remove("GODEBUG");
         cmd.arg("--state-dir")
             .arg(&state_dir)
@@ -559,5 +562,14 @@ mod tests {
         assert_eq!(parsed.auth_url, "https://login.tailscale.com/a/abc123");
         assert!(parsed.tunnel_errors.is_empty());
         assert!(parsed.host_bridge_errors.is_empty());
+    }
+
+    #[test]
+    fn deserializes_tunnel_open_result_with_null_errors() {
+        let raw = r#"{"ok":true,"localIp":"127.0.0.1","targetIp":"100.64.42.9","errors":null}"#;
+        let parsed: TunnelOpenResult = serde_json::from_str(raw).unwrap();
+        assert!(parsed.ok);
+        assert_eq!(parsed.local_ip, "127.0.0.1");
+        assert!(parsed.errors.is_empty());
     }
 }

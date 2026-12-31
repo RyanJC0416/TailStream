@@ -180,6 +180,47 @@ async fn get_hostname() -> String {
     "unknown-host".to_string()
 }
 
+async fn get_local_host_names() -> Vec<String> {
+    let mut names = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let (computer, local) = tokio::join!(
+            run_cmd("/usr/sbin/scutil", &["--get", "ComputerName"], 3),
+            run_cmd("/usr/sbin/scutil", &["--get", "LocalHostName"], 3)
+        );
+        for res in [computer, local].into_iter().flatten() {
+            let name = res.stdout.trim();
+            if res.success() && !name.is_empty() && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        if !name.trim().is_empty() { names.push(name); }
+    }
+    names
+}
+
+fn local_ipv4_addresses(raw: &str) -> Vec<String> {
+    let mut addresses: Vec<String> = raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            if line.trim_start().starts_with("inet ") {
+                parts.next();
+                parts.next()
+            } else {
+                // Windows Get-NetIPAddress table has InterfaceAlias followed by IPAddress.
+                parts.last()
+            }
+        })
+        .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string()).collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
 async fn inspect_tailscale() -> TailscaleInfo {
     let mut info = TailscaleInfo {
         backend_state: "NotInstalled".to_string(),
@@ -220,6 +261,7 @@ async fn inspect_tailscale() -> TailscaleInfo {
             .map(|o| o.stdout)
             .unwrap_or_default();
 
+        info.local_interface_ips = local_ipv4_addresses(&ifcfg);
         let (has_100, proxy_detected, proxy_detail) = analyze_network_tables(&ifcfg, &routes);
         info.has_system_100_route = has_100;
         info.proxy_tun_detected = proxy_detected;
@@ -254,6 +296,7 @@ async fn inspect_tailscale() -> TailscaleInfo {
             .map(|o| o.stdout)
             .unwrap_or_default();
 
+        info.local_interface_ips = local_ipv4_addresses(&ipcfg);
         let (has_100, proxy_detected, proxy_detail) = analyze_network_tables(&ipcfg, &routes);
         info.has_system_100_route = has_100;
         info.proxy_tun_detected = proxy_detected;
@@ -555,36 +598,30 @@ pub fn build_diagnostics(
 ) -> Vec<DiagnosticItem> {
     let mut items = Vec::new();
 
-    // 1. Tailscale status
+    // 1. External system Tailscale status (optional in v2 since built-in tsnet works standalone)
     if !tailscale.installed {
         items.push(DiagnosticItem {
             id: "tailscale_missing".into(),
-            severity: Severity::Error,
-            title_zh: "未安装官方系统级 Tailscale".into(),
-            title_en: "Official Tailscale not installed".into(),
-            detail_zh: "Moonlight 与 Apollo/Sunshine 需要系统级 Tailscale 建立 100.64.0.0/10 路由才能直连。".into(),
-            detail_en: "System-level Tailscale is required to expose 100.64.0.0/10 routes for Moonlight and Apollo/Sunshine.".into(),
-            fix_hint_zh: Some("前往「一键部署」自动安装并开启官方 Tailscale。".into()),
-            fix_hint_en: Some("Run One-Click Deploy to install and start official Tailscale.".into()),
-            quick_action: Some("go_deploy".into()),
+            severity: Severity::Info,
+            title_zh: "未安装外部系统版 Tailscale（非必需）".into(),
+            title_en: "External system Tailscale not installed (optional)".into(),
+            detail_zh: "TailStream v2 已内置独立 tsnet 组网引擎，无需安装外部 Tailscale 即可直连远程设备。".into(),
+            detail_en: "TailStream v2 includes a built-in tsnet engine; external Tailscale is optional.".into(),
+            fix_hint_zh: None,
+            fix_hint_en: None,
+            quick_action: None,
         });
     } else if tailscale.backend_state != "Running" {
         items.push(DiagnosticItem {
             id: "tailscale_stopped".into(),
-            severity: Severity::Warn,
-            title_zh: format!("官方 Tailscale 当前未运行（{}）", tailscale.backend_state),
-            title_en: format!("Official Tailscale is not running ({})", tailscale.backend_state),
-            detail_zh: format!(
-                "已检测到官方 Tailscale（{}），但未连接，无法分配系统级 100.x 路由。",
-                tailscale.self_ip.as_deref().unwrap_or("未分配 IP")
-            ),
-            detail_en: format!(
-                "Official Tailscale is installed ({}), but disconnected.",
-                tailscale.self_ip.as_deref().unwrap_or("no IP yet")
-            ),
-            fix_hint_zh: Some("点击右侧按钮立即执行 Tailscale up 开启连接。".into()),
-            fix_hint_en: Some("Click Quick Fix to run `tailscale up`.".into()),
-            quick_action: Some("tailscale_up".into()),
+            severity: Severity::Info,
+            title_zh: format!("外部系统版 Tailscale 已停止（{} · 不影响内置组网）", tailscale.backend_state),
+            title_en: format!("External Tailscale stopped ({} · built-in tsnet works standalone)", tailscale.backend_state),
+            detail_zh: "TailStream 内置 tsnet 独立运行，无需开启外部系统版 Tailscale 也能直连配对和串流。".into(),
+            detail_en: "TailStream's built-in tsnet operates independently without external Tailscale.".into(),
+            fix_hint_zh: None,
+            fix_hint_en: None,
+            quick_action: None,
         });
     } else {
         items.push(DiagnosticItem {
@@ -659,50 +696,32 @@ pub fn build_diagnostics(
         });
     }
 
-    // 4. Moonlight status
-    if moonlight.installed {
-        items.push(DiagnosticItem {
-            id: "moonlight_ok".into(),
-            severity: Severity::Ok,
-            title_zh: format!(
-                "Moonlight 客户端已就绪（{}）",
-                moonlight.version.as_deref().unwrap_or("已安装")
-            ),
-            title_en: format!(
-                "Moonlight client ready ({})",
-                moonlight.version.as_deref().unwrap_or("installed")
-            ),
-            detail_zh: format!(
-                "路径：{}{}",
-                moonlight.path.as_deref().unwrap_or("-"),
-                if moonlight.running {
-                    "（当前正在运行）"
-                } else {
-                    ""
-                }
-            ),
-            detail_en: format!(
-                "Path: {}{}",
-                moonlight.path.as_deref().unwrap_or("-"),
-                if moonlight.running { " (running)" } else { "" }
-            ),
-            fix_hint_zh: None,
-            fix_hint_en: None,
-            quick_action: None,
-        });
-    } else {
-        items.push(DiagnosticItem {
-            id: "moonlight_missing".into(),
-            severity: Severity::Info,
-            title_zh: "本机未安装 Moonlight 客户端".into(),
-            title_en: "Moonlight client not installed".into(),
-            detail_zh: "若本机需要作为主控客户端（控制其他 Win/Mac），请安装 Moonlight。".into(),
-            detail_en: "Install Moonlight if this device will control remote Windows/Mac hosts.".into(),
-            fix_hint_zh: Some("在「一键部署」中勾选 Moonlight 安装即可。".into()),
-            fix_hint_en: Some("Select Moonlight in One-Click Deploy.".into()),
-            quick_action: Some("go_deploy".into()),
-        });
-    }
+    // 4. Built-in Moonlight player (always available in TailStream v2; external Moonlight is optional)
+    items.push(DiagnosticItem {
+        id: "moonlight_builtin_ok".into(),
+        severity: Severity::Ok,
+        title_zh: if moonlight.installed {
+            format!(
+                "内置 Moonlight 播放器已就绪（另检测到外部 Moonlight {}）",
+                moonlight.version.as_deref().unwrap_or("")
+            )
+        } else {
+            "内置 Moonlight 协议与 WebCodecs 播放器已就绪（无需外部 Moonlight）".into()
+        },
+        title_en: if moonlight.installed {
+            format!(
+                "Built-in Moonlight player ready (external Moonlight {} also present)",
+                moonlight.version.as_deref().unwrap_or("")
+            )
+        } else {
+            "Built-in Moonlight protocol & WebCodecs player ready (no external Moonlight needed)".into()
+        },
+        detail_zh: "直接在 TailStream 窗口内完成配对、读取主机应用与硬解远程桌面控制。".into(),
+        detail_en: "Handles pairing, app listing, and hardware-decoded remote control directly inside TailStream.".into(),
+        fix_hint_zh: None,
+        fix_hint_en: None,
+        quick_action: None,
+    });
 
     // 5. Host engine & headless readiness
     if os == "windows" {
@@ -822,8 +841,9 @@ pub async fn collect_snapshot() -> SystemSnapshot {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
 
-    let (hostname, tailscale, moonlight, apollo, sunshine, windows_host) = tokio::join!(
+    let (hostname, local_host_names, tailscale, moonlight, apollo, sunshine, windows_host) = tokio::join!(
         get_hostname(),
+        get_local_host_names(),
         inspect_tailscale(),
         inspect_moonlight(),
         inspect_apollo(),
@@ -838,6 +858,7 @@ pub async fn collect_snapshot() -> SystemSnapshot {
         os,
         arch,
         hostname,
+        local_host_names,
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         tailscale,
         moonlight,
@@ -852,6 +873,18 @@ pub async fn collect_snapshot() -> SystemSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_ipv4_interfaces_without_netmask_or_gateway() {
+        assert_eq!(local_ipv4_addresses("en0: flags
+  inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+  inet6 ::1
+  inet 100.64.0.2 netmask 0xffffffff
+"), vec!["100.64.0.2", "192.168.1.5"]);
+        assert_eq!(local_ipv4_addresses("InterfaceAlias IPAddress
+Wi-Fi 192.168.1.5
+Tailscale 100.64.0.2"), vec!["100.64.0.2", "192.168.1.5"]);
+    }
 
     #[test]
     fn parses_tailscale_json_and_peers() {

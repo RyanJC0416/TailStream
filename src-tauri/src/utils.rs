@@ -369,6 +369,14 @@ pub fn find_sunshine_bin() -> Option<String> {
 }
 
 /// Validate IP or hostname to prevent shell/arg injection when passing targets to external commands.
+/// Tailscale IPv4 uses 100.64.0.0/10, not every 100.x.x.x address.
+pub fn is_tailnet_ipv4(raw: &str) -> bool {
+    raw.trim().parse::<std::net::Ipv4Addr>().map(|ip| {
+        let [a, b, _, _] = ip.octets();
+        a == 100 && (64..=127).contains(&b)
+    }).unwrap_or(false)
+}
+
 pub fn validate_host_target(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -386,6 +394,14 @@ pub fn validate_host_target(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailnet_ipv4_range_boundaries() {
+        for ip in ["100.64.0.0", "100.127.255.255"] { assert!(is_tailnet_ipv4(ip)); }
+        for ip in ["100.63.255.255", "100.128.0.0", "100.1.1.1", "invalid"] {
+            assert!(!is_tailnet_ipv4(ip));
+        }
+    }
 
     #[test]
     fn validates_safe_host_targets() {

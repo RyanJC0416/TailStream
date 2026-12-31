@@ -337,6 +337,195 @@ pub async fn init_or_update_host_credentials(
     }
 }
 
+const APOLLO_PERM_LAUNCH: u32 = 0x0400_0000;
+pub const APOLLO_PERM_ALL: u32 = 0x071F_1F00;
+
+fn build_apollo_client_update_payload(item: &Value, perm: u32) -> Option<Value> {
+    let uuid = item.get("uuid")?.as_str()?.trim();
+    if uuid.is_empty() {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("TailStream Client");
+    let display_mode = item
+        .get("display_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let enable_legacy_ordering = item
+        .get("enable_legacy_ordering")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let allow_client_commands = item
+        .get("allow_client_commands")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let always_use_virtual_display = item
+        .get("always_use_virtual_display")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let do_cmds = item
+        .get("do")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let undo_cmds = item
+        .get("undo")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    Some(json!({
+        "uuid": uuid,
+        "name": name,
+        "display_mode": display_mode,
+        "enable_legacy_ordering": enable_legacy_ordering,
+        "allow_client_commands": allow_client_commands,
+        "always_use_virtual_display": always_use_virtual_display,
+        "do": do_cmds,
+        "undo": undo_cmds,
+        "perm": perm,
+    }))
+}
+
+/// Grants full remote-control permissions (`APOLLO_PERM_ALL`: launch + view + list + mouse/kbd/gamepad)
+/// to paired client(s) on an Apollo host via `/api/clients/list` + `/api/clients/update`.
+/// Silently succeeds as a no-op on standard Sunshine hosts that have no per-client `perm` field.
+pub async fn grant_apollo_client_permissions(
+    target: String,
+    port: u16,
+    username: String,
+    password: String,
+    client_name_filter: Option<String>,
+) -> Result<ActionResult, String> {
+    let base = host_base_url(&target, port)?;
+    let client = build_host_http_client()?;
+
+    let resp = client
+        .get(format!("{}/api/clients/list", base))
+        .basic_auth(&username, Some(&password))
+        .send()
+        .await
+        .map_err(|e| format!("无法连接主机管理接口 ({}): {}", base, e))?;
+
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err("主机管理账号或密码错误 (HTTP 401)".to_string());
+    }
+    if status.as_u16() == 403 {
+        return Err(
+            "主机 Apollo 管理端口 (47990) 仅允许本机访问。请在 Windows 本机打开 Apollo 后台 → PIN → 设备管理 → 编辑该设备 → 勾选「Launch Apps / 鼠标 / 键盘」权限后保存。"
+                .to_string(),
+        );
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("读取主机客户端列表失败 (HTTP {}): {}", status, body));
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析客户端列表 JSON 失败: {}", e))?;
+    let list = val
+        .get("named_certs")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("clients").and_then(|v| v.as_array()))
+        .cloned()
+        .unwrap_or_default();
+
+    let is_apollo = list.iter().any(|item| item.get("perm").is_some());
+    if !is_apollo {
+        return Ok(ActionResult {
+            ok: true,
+            message: "主机为标准 Sunshine，无需额外授予客户端权限".to_string(),
+            output: None,
+        });
+    }
+
+    let filter_norm = client_name_filter
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let needs_upgrade = |item: &Value| -> bool {
+        let perm = item.get("perm").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        (perm & APOLLO_PERM_ALL) != APOLLO_PERM_ALL
+    };
+
+    let mut targets: Vec<&Value> = if let Some(ref fname) = filter_norm {
+        let exact: Vec<&Value> = list
+            .iter()
+            .filter(|item| {
+                needs_upgrade(item)
+                    && item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|n| n.trim().to_ascii_lowercase() == *fname)
+                        .unwrap_or(false)
+            })
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            list.iter()
+                .filter(|item| {
+                    let perm = item.get("perm").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    (perm & APOLLO_PERM_LAUNCH) == 0
+                })
+                .collect()
+        }
+    } else {
+        list.iter().filter(|item| needs_upgrade(item)).collect()
+    };
+
+    if targets.is_empty() {
+        return Ok(ActionResult {
+            ok: true,
+            message: "Apollo 客户端已拥有完整启动与键鼠权限".to_string(),
+            output: None,
+        });
+    }
+
+    let mut updated_names = Vec::new();
+    for item in targets.drain(..) {
+        let Some(payload) = build_apollo_client_update_payload(item, APOLLO_PERM_ALL) else {
+            continue;
+        };
+        let cname = payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Client")
+            .to_string();
+        let uresp = client
+            .post(format!("{}/api/clients/update", base))
+            .basic_auth(&username, Some(&password))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("更新 Apollo 客户端权限失败: {}", e))?;
+        if !uresp.status().is_success() {
+            let code = uresp.status();
+            let body = uresp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Apollo /api/clients/update 返回 HTTP {}: {}",
+                code, body
+            ));
+        }
+        updated_names.push(cname);
+    }
+
+    Ok(ActionResult {
+        ok: true,
+        message: format!(
+            "已自动授予 Apollo 完整启动与键鼠控制权限（{}）",
+            updated_names.join(", ")
+        ),
+        output: None,
+    })
+}
+
 pub async fn submit_host_pin(
     target: String,
     port: u16,
@@ -373,9 +562,33 @@ pub async fn submit_host_pin(
         .unwrap_or(status.is_success());
 
     if status.is_success() && json_ok {
+        // Apollo assigns view|list only to newly paired clients by default; best-effort
+        // auto-upgrade to full control permissions once the TLS pairing handshake persists.
+        let g_target = target.clone();
+        let g_user = username.clone();
+        let g_pass = password.clone();
+        let g_name = name.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let _ = grant_apollo_client_permissions(
+                g_target.clone(),
+                port,
+                g_user.clone(),
+                g_pass.clone(),
+                Some(g_name.clone()),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = grant_apollo_client_permissions(g_target, port, g_user, g_pass, Some(g_name))
+                .await;
+        });
+
         Ok(ActionResult {
             ok: true,
-            message: format!("PIN {} accepted by host {}", clean_pin, target),
+            message: format!(
+                "PIN {} accepted by host {} (Apollo full permissions auto-grant queued)",
+                clean_pin, target
+            ),
             output: Some(text),
         })
     } else {
@@ -703,5 +916,26 @@ mod tests {
         let raw = "Redirecting log output to /tmp/Moonlight-1.log\nDesktop\nVirtual Display\nSteam\n";
         let apps = parse_moonlight_list_output(raw);
         assert_eq!(apps, vec!["Desktop", "Virtual Display", "Steam"]);
+    }
+
+    #[test]
+    fn builds_apollo_permission_update_payload_preserving_fields() {
+        let item = json!({
+            "uuid": "client-uuid-1",
+            "name": "TailStream Mac",
+            "display_mode": "2560x1600x60",
+            "perm": 0x0300_0000_u32,
+            "enable_legacy_ordering": true,
+            "allow_client_commands": true,
+            "always_use_virtual_display": true
+        });
+        let payload = build_apollo_client_update_payload(&item, APOLLO_PERM_ALL).unwrap();
+        assert_eq!(payload["uuid"], "client-uuid-1");
+        assert_eq!(payload["name"], "TailStream Mac");
+        assert_eq!(payload["always_use_virtual_display"], true);
+        assert_eq!(payload["perm"], 0x071F_1F00_u32);
+        assert_ne!(APOLLO_PERM_ALL & APOLLO_PERM_LAUNCH, 0);
+        assert_eq!(payload["do"], json!([]));
+        assert_eq!(payload["undo"], json!([]));
     }
 }

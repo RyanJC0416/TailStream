@@ -7,6 +7,7 @@ mod network;
 mod storage;
 mod stream_engine;
 mod tsnet_manager;
+mod telemetry;
 mod utils;
 
 use models::{
@@ -15,10 +16,11 @@ use models::{
     StreamLaunchRequest, SystemSnapshot,
 };
 use stream_engine::{
-    BuiltinAppEntry, BuiltinPairResult, BuiltinStreamSession, BuiltinStreamStartRequest,
-    StreamEngine,
+    ActiveStreamWindowInfo, BuiltinAppEntry, BuiltinPairResult, BuiltinStreamSession,
+    BuiltinStreamStartRequest, MacInputPermissions, MouseLockResult, StreamEngine,
 };
-use tauri::{AppHandle, Manager, RunEvent, State};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tsnet_manager::{BuiltinTsnetStatus, TsnetManager, TunnelOpenResult};
 
 #[tauri::command]
@@ -48,10 +50,12 @@ async fn run_tailscale_ping(
 async fn probe_host_ports(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target: String,
 ) -> Result<PortProbeResult, String> {
+    let _operation = engine.try_host_operation()?;
     // If built-in tsnet is active for a 100.x target, open tunnel first and probe via loopback
-    if target.trim().starts_with("100.") {
+    if utils::is_tailnet_ipv4(&target) {
         let st = tsnet.status(&app).await;
         if st.backend_state == "Running" {
             if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
@@ -80,9 +84,11 @@ async fn tsnet_status(
 async fn tsnet_start(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     auth_key: Option<String>,
     hostname: Option<String>,
 ) -> Result<BuiltinTsnetStatus, String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.start(&app, auth_key, hostname).await
 }
 
@@ -90,7 +96,9 @@ async fn tsnet_start(
 async fn tsnet_login_window(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.start_and_open_login_window(&app).await
 }
 
@@ -98,7 +106,9 @@ async fn tsnet_login_window(
 async fn tsnet_logout(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.logout(&app).await
 }
 
@@ -106,13 +116,16 @@ async fn tsnet_logout(
 async fn tsnet_open_tunnel(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target_ip: String,
 ) -> Result<TunnelOpenResult, String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.open_tunnel(&app, &target_ip).await
 }
 
 #[tauri::command]
-async fn tsnet_close_tunnel(app: AppHandle, tsnet: State<'_, TsnetManager>) -> Result<(), String> {
+async fn tsnet_close_tunnel(app: AppHandle, tsnet: State<'_, TsnetManager>, engine: State<'_, StreamEngine>) -> Result<(), String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.close_tunnel(&app).await
 }
 
@@ -120,8 +133,10 @@ async fn tsnet_close_tunnel(app: AppHandle, tsnet: State<'_, TsnetManager>) -> R
 async fn tsnet_set_host_bridge(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     enabled: bool,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     tsnet.set_host_bridge(&app, enabled).await
 }
 
@@ -146,6 +161,7 @@ fn builtin_unpair_local(app: AppHandle, target_ip: String) -> Result<ActionResul
 async fn builtin_pair_host(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target_ip: String,
     use_tsnet: bool,
     api_port: Option<u16>,
@@ -153,6 +169,7 @@ async fn builtin_pair_host(
     api_password: Option<String>,
     client_name: Option<String>,
 ) -> Result<BuiltinPairResult, String> {
+    let _operation = engine.try_host_operation()?;
     let auto_creds = match (api_username, api_password) {
         (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => Some((
             api_port.unwrap_or(47990),
@@ -169,10 +186,37 @@ async fn builtin_pair_host(
 async fn builtin_list_apps(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target_ip: String,
     use_tsnet: bool,
+    include_covers: Option<bool>,
 ) -> Result<Vec<BuiltinAppEntry>, String> {
-    stream_engine::list_apps_builtin(&app, &tsnet, &target_ip, use_tsnet).await
+    let _operation = engine.try_host_operation()?;
+    stream_engine::list_apps_builtin(&app, &tsnet, &target_ip, use_tsnet, include_covers.unwrap_or(true)).await
+}
+
+#[tauri::command]
+async fn grant_apollo_permissions(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
+    target_ip: String,
+    use_tsnet: bool,
+    api_port: Option<u16>,
+    api_username: String,
+    api_password: String,
+) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
+    stream_engine::grant_apollo_permissions_builtin(
+        &app,
+        &tsnet,
+        &target_ip,
+        use_tsnet,
+        api_port.unwrap_or(47990),
+        api_username,
+        api_password,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -185,10 +229,260 @@ async fn builtin_start_stream(
     stream_engine::start_builtin_stream(app, &tsnet, &engine, request).await
 }
 
+// WebKit may still have display-link callbacks queued while a media view closes.
+// Keep one stream WebView for the lifetime of the app; unmount its player and
+// hide the window instead of destroying a native WebView mid-render.
+struct WindowLifecycle {
+    transition: tokio::sync::Mutex<()>,
+    exiting: AtomicBool,
+    exit_ready: AtomicBool,
+}
+
+impl WindowLifecycle {
+    fn new() -> Self {
+        Self {
+            transition: tokio::sync::Mutex::new(()),
+            exiting: AtomicBool::new(false),
+            exit_ready: AtomicBool::new(false),
+        }
+    }
+}
+
+fn reset_stream_window(app: &AppHandle, show_main: bool) {
+    if let Some(win) = app.get_webview_window("stream") {
+        let _ = win.emit("stream-window-meta", Option::<ActiveStreamWindowInfo>::None);
+        if win.is_fullscreen().unwrap_or(false) {
+            let _ = win.set_fullscreen(false);
+        }
+        let _ = win.hide();
+        telemetry::record("stream_window_hidden", serde_json::json!({}));
+    }
+    if show_main {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+    }
+}
+
+async fn close_stream_window(app: &AppHandle, quit_remote_app: bool) {
+    let windows = app.state::<WindowLifecycle>();
+    let _transition = windows.transition.lock().await;
+    let engine = app.state::<StreamEngine>();
+    engine.stop_active(Some(app), quit_remote_app).await;
+    reset_stream_window(app, !windows.exiting.load(Ordering::SeqCst));
+}
+
+fn request_app_shutdown(app: AppHandle) {
+    let windows = app.state::<WindowLifecycle>();
+    if windows.exiting.swap(true, Ordering::SeqCst) { return; }
+    telemetry::record("app_exit_requested", serde_json::json!({}));
+    if let Some(main) = app.get_webview_window("main") { let _ = main.hide(); }
+    if let Some(stream) = app.get_webview_window("stream") { let _ = stream.hide(); }
+    tauri::async_runtime::spawn(async move {
+        close_stream_window(&app, true).await;
+        app.state::<TsnetManager>().shutdown().await;
+        // The player is detached and both native windows hidden. Allow queued
+        // WebKit display callbacks to settle before terminating the app.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        telemetry::record("app_exit_ready", serde_json::json!({}));
+        app.state::<WindowLifecycle>().exit_ready.store(true, Ordering::SeqCst);
+        app.exit(0);
+    });
+}
+
 #[tauri::command]
-async fn builtin_stop_stream(engine: State<'_, StreamEngine>) -> Result<(), String> {
-    engine.stop_active().await;
+async fn builtin_stop_stream(
+    app: AppHandle,
+    quit_remote_app: Option<bool>,
+) -> Result<(), String> {
+    close_stream_window(&app, quit_remote_app.unwrap_or(true)).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn builtin_resize_stream(
+    app: AppHandle,
+    tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
+    width: u32,
+    height: u32,
+) -> Result<BuiltinStreamSession, String> {
+    stream_engine::resize_builtin_stream(app, &tsnet, &engine, width, height).await
+}
+
+#[tauri::command]
+fn builtin_record_viewer_metrics(
+    engine: State<'_, StreamEngine>,
+    session_id: u64,
+    first_frame_ms: Option<u64>,
+    rendered_fps: u32,
+    decoded_frames: u64,
+    dropped_frames: u64,
+    decode_queue: u32,
+) {
+    if engine.current_generation() == session_id {
+        telemetry::record("viewer_metrics", serde_json::json!({
+            "session_id":session_id,"first_frame_ms":first_frame_ms,
+            "rendered_fps":rendered_fps,"decoded_frames":decoded_frames,
+            "dropped_frames":dropped_frames,"decode_queue":decode_queue
+        }));
+    }
+}
+
+#[tauri::command]
+fn builtin_set_swap_cmd(engine: State<'_, StreamEngine>, swap: bool) {
+    engine.set_swap_cmd_to_ctrl(swap);
+}
+
+#[tauri::command]
+async fn builtin_open_stream_window(
+    app: AppHandle,
+    engine: State<'_, StreamEngine>,
+    session: BuiltinStreamSession,
+    host_label: String,
+    lang: String,
+    is_mac_client: bool,
+    adaptive_resolution: Option<bool>,
+) -> Result<(), String> {
+    let windows = app.state::<WindowLifecycle>();
+    let _transition = windows.transition.lock().await;
+    if windows.exiting.load(Ordering::SeqCst) {
+        return Err("TailStream is shutting down".to_string());
+    }
+    let title = format!("TailStream — {} ({})", host_label, session.app_title);
+    let meta = ActiveStreamWindowInfo {
+        session,
+        host_label,
+        lang,
+        is_mac_client,
+        adaptive_resolution: adaptive_resolution.unwrap_or(false),
+    };
+    engine.set_window_meta(Some(meta.clone())).await;
+
+    if let Some(existing) = app.get_webview_window("stream") {
+        existing.set_title(&title).map_err(|e| e.to_string())?;
+        existing.emit("stream-window-meta", Some(meta)).map_err(|e| e.to_string())?;
+        existing.show().map_err(|e| e.to_string())?;
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        telemetry::record("stream_window_reused", serde_json::json!({}));
+        return Ok(());
+    }
+
+    WebviewWindowBuilder::new(&app, "stream", WebviewUrl::App("index.html".into()))
+        .title(&title)
+        .inner_size(1280.0, 720.0)
+        .min_inner_size(800.0, 500.0)
+        .center()
+        .focused(true)
+        .initialization_script("window.__TAILSTREAM_VIEW__ = 'stream';")
+        .build()
+        .map_err(|e| format!("Failed opening remote stream window: {}", e))?;
+    telemetry::record("stream_window_created", serde_json::json!({}));
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn builtin_get_active_stream(
+    engine: State<'_, StreamEngine>,
+) -> Result<Option<ActiveStreamWindowInfo>, String> {
+    Ok(engine.get_window_meta().await)
+}
+
+#[tauri::command]
+fn builtin_focus_stream_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(stream_win) = app.get_webview_window("stream") {
+        let _ = stream_win.show();
+        let _ = stream_win.unminimize();
+        let _ = stream_win.set_focus();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn builtin_toggle_stream_fullscreen(app: AppHandle) -> Result<bool, String> {
+    let win = app
+        .get_webview_window("stream")
+        .or_else(|| app.get_webview_window("main"))
+        .ok_or_else(|| "Stream window not found".to_string())?;
+    let next = !win.is_fullscreen().unwrap_or(false);
+    win.set_fullscreen(next)
+        .map_err(|e| format!("Failed toggling native fullscreen: {}", e))?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn builtin_set_mouse_lock(
+    app: AppHandle,
+    engine: State<'_, StreamEngine>,
+    locked: bool,
+) -> Result<MouseLockResult, String> {
+    engine.set_mouse_lock(&app, locked)
+}
+
+#[tauri::command]
+fn check_macos_input_permissions() -> MacInputPermissions {
+    StreamEngine::check_macos_input_permissions()
+}
+
+#[tauri::command]
+async fn open_accessibility_settings(app: AppHandle) -> Result<ActionResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        // MUST execute on the macOS AppKit main thread so TCC pops the native authorization
+        // alert AND automatically registers TailStream into Accessibility & Input Monitoring!
+        let (tx, rx) = tokio::sync::oneshot::channel::<MacInputPermissions>();
+        let _ = app.run_on_main_thread(move || {
+            let _ = StreamEngine::prompt_macos_input_permissions();
+            let perm = StreamEngine::check_macos_input_permissions();
+            let _ = tx.send(perm);
+        });
+        let perm = rx.await.unwrap_or(MacInputPermissions {
+            accessibility: false,
+            post_event: false,
+            input_monitoring: false,
+        });
+        if !perm.accessibility || !perm.input_monitoring {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            // Open whichever privacy pane is still missing: Accessibility first, then Input Monitoring!
+            let url = if !perm.accessibility {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            } else {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            };
+            let _ = utils::run_cmd("open", &[url], 5).await;
+        }
+        return Ok(ActionResult {
+            ok: true,
+            message: if perm.accessibility && perm.input_monitoring {
+                "TailStream 已拥有「辅助功能 + 输入监控」完整权限，游戏模式可全键独占拦截截屏与 Snipaste".to_string()
+            } else if !perm.accessibility {
+                format!(
+                    "已向 macOS 发起权限申请（ax={} post={} listen={}），已打开「辅助功能 / 系统与 App 保护覆盖」，点 + 添加 TailStream 即可",
+                    perm.accessibility, perm.post_event, perm.input_monitoring
+                )
+            } else {
+                format!(
+                    "已拥有「辅助功能」，还需授权「输入监控」（ax={} post={} listen={}），已为你打开「输入监控」页，点 + 添加或勾选 TailStream 后重启一次生效",
+                    perm.accessibility, perm.post_event, perm.input_monitoring
+                )
+            },
+            output: None,
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(ActionResult {
+            ok: true,
+            message: "Windows 游戏模式无需额外权限即可拦截 Alt+Tab / Win 键".to_string(),
+            output: None,
+        })
+    }
 }
 
 // --- Host Deployment, Fallback & System Tuning ---
@@ -244,13 +538,15 @@ fn get_proxy_bypass_rules() -> String {
 async fn inspect_host_console(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target: String,
     port: u16,
     username: String,
     password: String,
 ) -> Result<HostConsoleSnapshot, String> {
+    let _operation = engine.try_host_operation()?;
     let mut connect = target.clone();
-    if target.trim().starts_with("100.") {
+    if utils::is_tailnet_ipv4(&target) {
         let st = tsnet.status(&app).await;
         if st.backend_state == "Running" {
             if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
@@ -289,6 +585,7 @@ async fn init_or_update_host_credentials(
 async fn submit_host_pin(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target: String,
     port: u16,
     username: String,
@@ -296,8 +593,9 @@ async fn submit_host_pin(
     pin: String,
     client_name: String,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     let mut connect = target.clone();
-    if target.trim().starts_with("100.") {
+    if utils::is_tailnet_ipv4(&target) {
         let st = tsnet.status(&app).await;
         if st.backend_state == "Running" {
             if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
@@ -325,14 +623,16 @@ async fn auto_pair_in_app(
 async fn unpair_host_client(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target: String,
     port: u16,
     username: String,
     password: String,
     uuid: String,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     let mut connect = target.clone();
-    if target.trim().starts_with("100.") {
+    if utils::is_tailnet_ipv4(&target) {
         let st = tsnet.status(&app).await;
         if st.backend_state == "Running" {
             if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
@@ -360,13 +660,15 @@ async fn set_host_remote_api_access(
 async fn restart_host_via_api(
     app: AppHandle,
     tsnet: State<'_, TsnetManager>,
+    engine: State<'_, StreamEngine>,
     target: String,
     port: u16,
     username: String,
     password: String,
 ) -> Result<ActionResult, String> {
+    let _operation = engine.try_host_operation()?;
     let mut connect = target.clone();
-    if target.trim().starts_with("100.") {
+    if utils::is_tailnet_ipv4(&target) {
         let st = tsnet.status(&app).await;
         if st.backend_state == "Running" {
             if let Ok(t) = tsnet.open_tunnel(&app, target.trim()).await {
@@ -427,6 +729,45 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(TsnetManager::new())
         .manage(StreamEngine::new())
+        .manage(WindowLifecycle::new())
+        .setup(|app| {
+            if let Ok(path) = app.path().app_log_dir() {
+                telemetry::init(path);
+                telemetry::record("app_started", serde_json::json!({}));
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| match event {
+            tauri::WindowEvent::Focused(false) => {
+                let has_stream_win = window.app_handle().get_webview_window("stream")
+                    .and_then(|win| win.is_visible().ok()).unwrap_or(false);
+                if window.label() == "stream" || (!has_stream_win && window.label() == "main") {
+                    if let Some(eng) = window.app_handle().try_state::<StreamEngine>() {
+                        eng.release_mouse_lock_sync(window.app_handle());
+                    }
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "stream" {
+                    api.prevent_close();
+                    let app_handle = window.app_handle().clone();
+                    let engine = app_handle.state::<StreamEngine>();
+                    engine.release_mouse_lock_sync(&app_handle);
+                    telemetry::record("stream_close_requested", serde_json::json!({"active":engine.has_active_stream()}));
+                    if engine.has_active_stream() {
+                        let _ = window.emit("stream-close-requested", true);
+                    } else {
+                        tauri::async_runtime::spawn(async move {
+                            close_stream_window(&app_handle, true).await;
+                        });
+                    }
+                } else if window.label() == "main" {
+                    api.prevent_close();
+                    request_app_shutdown(window.app_handle().clone());
+                }
+            }
+            _ => {}
+        })
         .invoke_handler(tauri::generate_handler![
             get_system_snapshot,
             run_tailscale_ping,
@@ -443,8 +784,19 @@ pub fn run() {
             builtin_unpair_local,
             builtin_pair_host,
             builtin_list_apps,
+            grant_apollo_permissions,
             builtin_start_stream,
+            builtin_resize_stream,
+            builtin_set_swap_cmd,
             builtin_stop_stream,
+            builtin_record_viewer_metrics,
+            builtin_open_stream_window,
+            builtin_get_active_stream,
+            builtin_focus_stream_window,
+            builtin_toggle_stream_fullscreen,
+            builtin_set_mouse_lock,
+            check_macos_input_permissions,
+            open_accessibility_settings,
             run_one_click_deploy,
             launch_stream,
             pair_host,
@@ -473,13 +825,11 @@ pub fn run() {
         .expect("error while building TailStream application");
 
     app.run(|handle, event| {
-        if let RunEvent::Exit = event {
-            let tsnet = handle.state::<TsnetManager>();
-            let engine = handle.state::<StreamEngine>();
-            tauri::async_runtime::block_on(async {
-                engine.stop_active().await;
-                tsnet.shutdown().await;
-            });
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if !handle.state::<WindowLifecycle>().exit_ready.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                request_app_shutdown(handle.clone());
+            }
         }
     });
 }
